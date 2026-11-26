@@ -1,9 +1,20 @@
 # Fastly Snippets
 
+## Why this exists
+
+Not everyone who runs on Fastly gets access to the Fastly web UI. If your
+Fastly service comes through a platform such as **Upsun / Platform.sh**, you
+get API tokens but no console, so VCL snippets can only be managed through
+the API. This app gives you that missing UI on top of your tokens.
+
+![Versions, snippets and the snippet editor](docs/screenshot.png)
+
+![Accounts dialog](docs/accounts.png)
+
+## What it does
+
 A desktop app (macOS, Windows, Linux) for managing **Fastly VCL snippets**
-across several Fastly API tokens. It's meant for setups where you have tokens
-but no access to the Fastly web console, for example Fastly through
-Upsun / Platform.sh.
+across several Fastly API tokens.
 
 - **Accounts**: named tokens ("Client1", "Client2 Stage", …), managed in the app.
   - Tokens live in the **OS keychain**: macOS Keychain, Windows Credential Manager, or Linux Secret Service.

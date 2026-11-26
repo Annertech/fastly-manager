@@ -25,6 +25,7 @@ Go module name: `fastly-snippet-ui`. Go version comes from `go.mod` (currently 1
 | `cmd/server/` | Web/Docker entry, configured by env vars (see README). |
 | `fakefastly/` | In-memory imitation of the subset of the Fastly API this app uses. For tests and demos, not a faithful emulator. |
 | `cmd/fakefastly/` | Runs the fake on `127.0.0.1:8099`. |
+| `docs/` | README screenshots (redact account names, service IDs, token hints and client-specific VCL before adding). |
 | `build/appicon.png` | Wails app icon. `build/bin/` and generated platform dirs are gitignored. |
 | `.github/workflows/build.yml` | CI: gofmt/tidy/vet/test, desktop builds (macOS universal, Windows and Linux amd64), a Docker image build check, and a GitHub Release with checksums on version tags like `0.0.1` (no `v` prefix). Actions are pinned by SHA. |
 
