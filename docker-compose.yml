@@ -1,0 +1,17 @@
+services:
+  fastly-snippet-ui:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - fsui-data:/data   # accounts + tokens (tokens.json is mode 0600)
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # Safe only because the port is published on 127.0.0.1. Remove this and
+      # set BASIC_AUTH_* if you expose it: the UI holds tokens that can change production.
+      INSECURE_NO_AUTH: "1"
+    restart: unless-stopped
+volumes:
+  fsui-data:

@@ -1,0 +1,10 @@
+.env
+build/bin/
+build/windows/
+build/darwin/
+/fastly-snippet-ui
+accounts.json
+tokens.json
+audit.log
+*.tmp
+frontend/wailsjs/

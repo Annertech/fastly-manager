@@ -1,0 +1,84 @@
+// Fastly Snippets desktop app (Wails). Build with `wails build`; see README.
+package main
+
+import (
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+
+	"github.com/wailsapp/wails/v2"
+	"github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/mac"
+
+	"fastly-snippet-ui/backend"
+	"fastly-snippet-ui/frontend"
+)
+
+func dataDir() string {
+	if d := os.Getenv("FSUI_DATA_DIR"); d != "" {
+		return d
+	}
+	cfg, err := os.UserConfigDir()
+	if err != nil {
+		log.Fatal(err)
+	}
+	return filepath.Join(cfg, "fastly-snippet-ui")
+}
+
+func main() {
+	dir := dataDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Fatal(err)
+	}
+	// Every change made through the app is appended to audit.log in the data dir.
+	if f, err := os.OpenFile(filepath.Join(dir, "audit.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		log.SetOutput(io.MultiWriter(os.Stderr, f))
+		defer f.Close()
+	}
+
+	// Tokens go to the OS keychain. If there is none (e.g. Linux without a
+	// Secret Service), fall back to a 0600 file and say so in the UI.
+	var vault backend.TokenVault = backend.KeyringVault{}
+	warning := ""
+	if os.Getenv("FSUI_VAULT") == "file" {
+		vault = backend.NewFileVault(dir)
+	} else if err := backend.ProbeKeyring(); err != nil {
+		vault = backend.NewFileVault(dir)
+		warning = "No OS keychain available (" + err.Error() + "). Tokens are stored in a file readable only by your user."
+	}
+	store, err := backend.OpenStore(dir, vault)
+	if err != nil {
+		log.Fatal(err)
+	}
+	store.Warning = warning
+
+	api := backend.NewAPI(store, backend.Options{
+		APIURL:    os.Getenv("FASTLY_API_URL"), // empty = https://api.fastly.com
+		CanManage: true,
+	})
+	app := NewApp(api)
+
+	err = wails.Run(&options.App{
+		Title:     "Fastly Snippets",
+		Width:     1440,
+		Height:    900,
+		MinWidth:  960,
+		MinHeight: 600,
+		AssetServer: &assetserver.Options{
+			Assets: frontend.Assets,
+		},
+		BackgroundColour: &options.RGBA{R: 246, G: 247, B: 249, A: 255},
+		OnStartup:        app.startup,
+		OnDomReady:       app.domReady,
+		OnBeforeClose:    app.beforeClose,
+		Bind:             []interface{}{app},
+		Mac: &mac.Options{
+			About: &mac.AboutInfo{Title: "Fastly Snippets", Message: "View, edit and deploy Fastly VCL snippets."},
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+}
