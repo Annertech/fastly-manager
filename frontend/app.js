@@ -423,64 +423,120 @@ function renderVersionActions() {
   if (ro) box.append(h('div', { class: 'hint' }, 'Read-only account: changes are disabled.'));
 }
 
+// ---------- snippet pane: collapsible groups + fuzzy search ----------
+const collapsed = new Set((() => { try { return JSON.parse(store.get('collapsed') || '[]'); } catch { return []; } })());
+function toggleGroup(id) {
+  if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id);
+  store.set('collapsed', JSON.stringify([...collapsed]));
+  renderSnippets();
+}
+
+// Fuzzy match of q against text: a plain substring scores highest, otherwise
+// every character of q must appear in order. Returns { score, at } (matched
+// positions) or null.
+function fuzzy(q, text) {
+  const t = text.toLowerCase();
+  q = q.toLowerCase();
+  const i = t.indexOf(q);
+  if (i >= 0) return { score: 1000 - i - t.length / 100, at: Array.from({ length: q.length }, (_, k) => i + k) };
+  const at = [];
+  let score = 0, from = 0;
+  for (const ch of q) {
+    if (ch === ' ') continue;
+    const j = t.indexOf(ch, from);
+    if (j < 0) return null;
+    score += 1 + (at.length && j === at[at.length - 1] + 1 ? 4 : 0) + (j === 0 || /[\s_\-.:]/.test(t[j - 1]) ? 3 : 0);
+    at.push(j);
+    from = j + 1;
+  }
+  return { score, at };
+}
+function highlight(text, at) {
+  if (!at || !at.length) return text;
+  const set = new Set(at), out = [];
+  let run = '', marked = false;
+  const flush = () => { if (run) out.push(marked ? h('mark', {}, run) : run); run = ''; };
+  [...text].forEach((ch, i) => { const m = set.has(i); if (m !== marked) { flush(); marked = m; } run += ch; });
+  flush();
+  return out;
+}
+
+// One entry per snippet, ACL and dictionary of the selected version.
+function paneGroups() {
+  const groups = [];
+  for (const s of sortSnippets(S.snippets)) {
+    const id = 'type:' + s.type;
+    let g = groups[groups.length - 1];
+    if (!g || g.id !== id) groups.push(g = { id, label: s.type === 'none' ? 'none (manual include)' : 'vcl_' + s.type, items: [] });
+    g.items.push({
+      name: s.name, sel: s.name === S.sel && !S.acl && !S.dict, open: () => selectSnippet(s.name), content: snippetText(s),
+      badges: [isDyn(s) && h('span', { class: 'badge warn', title: 'Dynamic: content can be changed without a new version' }, 'dynamic')],
+      sub: 'priority ' + s.priority,
+    });
+  }
+  groups.push({
+    id: 'acls', label: 'ACLs (IP lists)', error: S.aclError && 'Could not list ACLs: ' + S.aclError, empty: 'No ACLs in this version.',
+    action: editable() && h('button', { class: 'link', title: 'Add an ACL to this draft version', onclick: (e) => { e.stopPropagation(); newACL(e.currentTarget); } }, '+ New ACL'),
+    items: [...S.acls].sort((x, y) => x.name.localeCompare(y.name)).map((a) => ({
+      name: a.name, sel: a.name === S.acl, open: () => selectACL(a.name), sub: 'IP / CIDR list',
+      badges: [h('span', { class: 'badge warn', title: 'Entries change live traffic without a new version' }, 'live entries')],
+    })),
+  });
+  groups.push({
+    id: 'dicts', label: 'Dictionaries', error: S.dictError && 'Could not list dictionaries: ' + S.dictError, empty: 'No dictionaries in this version.',
+    action: editable() && h('button', { class: 'link', title: 'Add an edge dictionary to this draft version', onclick: (e) => { e.stopPropagation(); newDict(e.currentTarget); } }, '+ New dictionary'),
+    items: [...S.dicts].sort((x, y) => x.name.localeCompare(y.name)).map((d) => ({
+      name: d.name, sel: d.name === S.dict, open: () => selectDict(d.name), sub: isEdgeSecurity(d) ? 'Next-Gen WAF edge settings' : 'key / value table',
+      badges: [isWriteOnly(d) && h('span', { class: 'badge', title: 'Values cannot be read back' }, 'write-only'),
+        h('span', { class: 'badge warn', title: 'Items change live traffic without a new version' }, 'live items')],
+    })),
+  });
+  return groups;
+}
+
 function renderSnippets() {
   $('#snippets-title').textContent = S.v ? `Snippets · v${S.v}` : 'Snippets';
   $('#new-snippet').hidden = S.readOnly || !S.v;
   $('#new-snippet').disabled = !editable();
   $('#new-snippet').title = editable() ? 'Add a snippet to this draft version' : 'This version is locked: clone it first';
+  $('#snippet-search-box').hidden = !S.v;
   const ul = clear($('#snippets'));
   if (!S.v) return;
-  if (!S.snippets.length) ul.append(h('li', { class: 'empty' }, 'No VCL snippets in this version.'));
-  let lastType = null;
-  for (const s of sortSnippets(S.snippets)) {
-    if (s.type !== lastType) { ul.append(h('li', { class: 'group' }, s.type === 'none' ? 'none (manual include)' : 'vcl_' + s.type)); lastType = s.type; }
-    ul.append(h('li', {
-      class: 'item' + (s.name === S.sel ? ' sel' : ''), tabIndex: 0,
-      onclick: () => selectSnippet(s.name),
-      onkeydown: (e) => { if (e.key === 'Enter') selectSnippet(s.name); },
-    },
-    h('div', { class: 'row' },
-      h('span', { class: 'grow', title: s.name }, s.name),
-      isDyn(s) && h('span', { class: 'badge warn', title: 'Dynamic: content can be changed without a new version' }, 'dynamic')),
-    h('div', { class: 'sub' }, 'priority ' + s.priority)));
+  const q = ($('#snippet-search').value || '').trim();
+  let groups = paneGroups();
+  if (q) {
+    // Names match fuzzily; snippet content matches as plain text.
+    groups = groups.map((g) => ({ ...g, items: g.items.map((it) => {
+      const m = fuzzy(q, it.name);
+      if (m) return { ...it, score: m.score + 100, at: m.at };
+      if (it.content && it.content.toLowerCase().includes(q.toLowerCase())) return { ...it, score: 1, inContent: true };
+      return null;
+    }).filter(Boolean).sort((a, b) => b.score - a.score) })).filter((g) => g.items.length);
+    if (!groups.length) { ul.append(h('li', { class: 'empty' }, `Nothing matches "${q}".`)); return; }
+  } else if (!S.snippets.length) {
+    ul.append(h('li', { class: 'empty' }, 'No VCL snippets in this version.'));
   }
-  renderACLList(ul);
-  renderDictList(ul);
-}
-
-function renderDictList(ul) {
-  ul.append(h('li', { class: 'group row' },
-    h('span', { class: 'grow' }, 'Dictionaries'),
-    editable() && h('button', { class: 'link', title: 'Add an edge dictionary to this draft version', onclick: (e) => newDict(e.currentTarget) }, '+ New dictionary')));
-  if (S.dictError) { ul.append(h('li', { class: 'empty' }, 'Could not list dictionaries: ' + S.dictError)); return; }
-  if (!S.dicts.length) { ul.append(h('li', { class: 'empty' }, 'No dictionaries in this version.')); return; }
-  for (const d of [...S.dicts].sort((x, y) => x.name.localeCompare(y.name))) {
+  for (const g of groups) {
+    const shut = !q && collapsed.has(g.id);
     ul.append(h('li', {
-      class: 'item' + (d.name === S.dict ? ' sel' : ''), tabIndex: 0,
-      onclick: () => selectDict(d.name),
-      onkeydown: (e) => { if (e.key === 'Enter') selectDict(d.name); },
+      class: 'group row toggle', tabIndex: 0, role: 'button', 'aria-expanded': String(!shut),
+      title: shut ? 'Show' : 'Hide', onclick: () => !q && toggleGroup(g.id),
+      onkeydown: (e) => { if ((e.key === 'Enter' || e.key === ' ') && !q) { e.preventDefault(); toggleGroup(g.id); } },
     },
-    h('div', { class: 'row' }, h('span', { class: 'grow', title: d.name }, d.name),
-      isWriteOnly(d) && h('span', { class: 'badge', title: 'Values cannot be read back' }, 'write-only'),
-      h('span', { class: 'badge warn', title: 'Items change live traffic without a new version' }, 'live items')),
-    h('div', { class: 'sub' }, isEdgeSecurity(d) ? 'Next-Gen WAF edge settings' : 'key / value table')));
-  }
-}
-
-function renderACLList(ul) {
-  ul.append(h('li', { class: 'group row' },
-    h('span', { class: 'grow' }, 'ACLs (IP lists)'),
-    editable() && h('button', { class: 'link', title: 'Add an ACL to this draft version', onclick: (e) => newACL(e.currentTarget) }, '+ New ACL')));
-  if (S.aclError) { ul.append(h('li', { class: 'empty' }, 'Could not list ACLs: ' + S.aclError)); return; }
-  if (!S.acls.length) { ul.append(h('li', { class: 'empty' }, 'No ACLs in this version.')); return; }
-  for (const a of [...S.acls].sort((x, y) => x.name.localeCompare(y.name))) {
-    ul.append(h('li', {
-      class: 'item' + (a.name === S.acl ? ' sel' : ''), tabIndex: 0,
-      onclick: () => selectACL(a.name),
-      onkeydown: (e) => { if (e.key === 'Enter') selectACL(a.name); },
-    },
-    h('div', { class: 'row' }, h('span', { class: 'grow', title: a.name }, a.name), h('span', { class: 'badge warn', title: 'Entries change live traffic without a new version' }, 'live entries')),
-    h('div', { class: 'sub' }, 'IP / CIDR list')));
+    h('span', { class: 'chev', 'aria-hidden': 'true' }, shut ? '▸' : '▾'),
+    h('span', { class: 'grow' }, g.label, h('span', { class: 'count' }, ` ${g.items.length}`)),
+    g.action));
+    if (shut) continue;
+    if (g.error) { ul.append(h('li', { class: 'empty' }, g.error)); continue; }
+    if (!g.items.length && g.empty) { ul.append(h('li', { class: 'empty' }, g.empty)); continue; }
+    for (const it of g.items) {
+      ul.append(h('li', {
+        class: 'item' + (it.sel ? ' sel' : ''), tabIndex: 0,
+        onclick: it.open, onkeydown: (e) => { if (e.key === 'Enter') it.open(); },
+      },
+      h('div', { class: 'row' }, h('span', { class: 'grow', title: it.name }, highlight(it.name, it.at)), it.badges),
+      h('div', { class: 'sub' }, it.sub, it.inContent && ' · matches content')));
+    }
   }
 }
 
@@ -1436,6 +1492,12 @@ $('#manual-service').addEventListener('submit', (e) => {
   if (id) guarded(() => selectService(id));
 });
 $('#new-snippet').addEventListener('click', () => selectSnippet(NEW));
+$('#snippet-search').addEventListener('input', () => renderSnippets());
+$('#snippet-search').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.target.value = ''; renderSnippets(); }
+  else if (e.key === 'Enter') { e.preventDefault(); const first = $('#snippets li.item'); if (first) first.click(); }
+  else if (e.key === 'ArrowDown') { e.preventDefault(); const first = $('#snippets li.item'); if (first) first.focus(); }
+});
 $('#refresh').addEventListener('click', (e) => guarded(refresh, e.currentTarget));
 $('#manage-accounts').addEventListener('click', () => openAccounts(false));
 document.querySelectorAll('#view-switch button').forEach((b) => b.addEventListener('click', () => {
@@ -1445,6 +1507,12 @@ document.querySelectorAll('#view-switch button').forEach((b) => b.addEventListen
   renderView();
 }));
 document.addEventListener('keydown', (e) => {
+  if (e.key === '/' && S.view === 'snippets' && S.v && !e.ctrlKey && !e.metaKey && !e.altKey &&
+    !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement && document.activeElement.tagName) && !document.querySelector('dialog[open]')) {
+    e.preventDefault();
+    $('#snippet-search').focus();
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && S.tab === 'editor' && S.editor) { e.preventDefault(); S.editor.save(); }
 });
 

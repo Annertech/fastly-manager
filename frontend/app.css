@@ -290,3 +290,13 @@ code { font: 12.5px var(--mono); background: var(--panel-2); padding: 0 4px; bor
 .dict-table td.dict-value input { width: 100%; }
 .dict-table .add-row input { width: 100%; }
 .dict-table .add-row td { background: var(--panel-2); }
+
+/* ---------- snippet pane: groups and search ---------- */
+.pane-search { padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.pane-search input { width: 100%; }
+.list li.group.toggle { cursor: pointer; user-select: none; gap: 6px; align-items: center; z-index: 1; }
+.list li.group.toggle:hover { color: var(--text); }
+.list li.group.toggle:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.list li.group .chev { width: 10px; display: inline-block; text-align: center; }
+.list li.group .count { font-weight: 400; opacity: .8; }
+.list mark { background: var(--warn-bg); color: inherit; border-radius: 2px; padding: 0 1px; }

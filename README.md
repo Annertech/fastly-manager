@@ -21,7 +21,8 @@ ACLs and traffic across several Fastly API tokens.
   - "Check token" verifies a token and shows its scope and expiry. If the token is limited to specific services, it fills in those service IDs.
   - Optional per-account **read-only** mode and a **color stripe** (e.g. red = production).
 - **Versions**: active, draft and locked state, comments, and dates. Clone, validate, and activate.
-- **Snippets**: grouped by subroutine and sorted by priority. Create, edit (name, type, priority, content), and delete them.
+- **Snippets**: grouped by subroutine (each group collapses) and sorted by priority. Create, edit (name, type, priority, content), and delete them.
+  A fuzzy search (<kbd>/</kbd>) finds snippets, ACLs and dictionaries by name, and snippets by content.
   The editor has line numbers and auto-indent, and <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>S</kbd> saves.
 - **Dynamic snippets**: edit their content live, after an explicit confirmation that names the account and service.
 - **Diffs**: compare a snippet with the active version, or compare any two versions (snippets, or the full generated VCL).
