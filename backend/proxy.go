@@ -36,6 +36,7 @@ type API struct {
 	store  *Store
 	opts   Options
 	client *http.Client
+	sec    secCache // security status answers, see security.go
 }
 
 const defaultAPIURL = "https://api.fastly.com"
@@ -95,6 +96,9 @@ var routes = []route{
 	rt("GET", reSID+`/versions/`+reVer+`/acls`, "GET", "/service/%s/version/%s/acl", false, ""),
 	rt("POST", reSID+`/versions/`+reVer+`/acls`, "POST", "/service/%s/version/%s/acl", true, "create ACL"),
 	rt("DELETE", reSID+`/versions/`+reVer+`/acls/`+reName, "DELETE", "/service/%s/version/%s/acl/%s", false, "delete ACL"),
+	rt("GET", reSID+`/versions/`+reVer+`/dictionaries`, "GET", "/service/%s/version/%s/dictionary", false, ""),
+	rt("POST", reSID+`/versions/`+reVer+`/dictionaries`, "POST", "/service/%s/version/%s/dictionary", true, "create dictionary"),
+	rt("DELETE", reSID+`/versions/`+reVer+`/dictionaries/`+reName, "DELETE", "/service/%s/version/%s/dictionary/%s", false, "delete dictionary"),
 }
 
 // svcRoute is an API endpoint with its own handler (stats, ACL entries, ...)
@@ -111,12 +115,16 @@ func svcRe(tail string) *regexp.Regexp {
 
 var (
 	reACLEntries = svcRe(`/acls/([A-Za-z0-9]{1,64})/entries`)
+	reDictItems  = svcRe(`/dictionaries/([A-Za-z0-9]{1,64})/items`)
 	svcRoutes    = []svcRoute{
 		{svcRe(`/stats`), "GET", (*API).serviceStats},
 		{svcRe(`/realtime/(h|[0-9]{1,12})`), "GET", (*API).serviceRealtime},
 		{svcRe(`/activations`), "GET", (*API).serviceActivations},
 		{reACLEntries, "GET", (*API).listACLEntries},
 		{reACLEntries, "PATCH", (*API).updateACLEntries},
+		{reDictItems, "GET", (*API).listDictItems},
+		{reDictItems, "PATCH", (*API).updateDictItems},
+		{svcRe(`/security`), "GET", (*API).serviceSecurity},
 	}
 )
 
@@ -136,6 +144,7 @@ var (
 // Fields the UI may send to Fastly.
 var allowedFormKeys = map[string]bool{
 	"name": true, "type": true, "content": true, "priority": true, "dynamic": true, "comment": true,
+	"write_only": true, // dictionaries
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -397,7 +406,11 @@ func formFromJSON(r *http.Request) (string, error) {
 		case json.Number:
 			form.Set(k, x.String())
 		case bool:
-			form.Set(k, map[bool]string{true: "1", false: "0"}[x])
+			if k == "write_only" { // documented as true/false; snippet flags take 1/0
+				form.Set(k, strconv.FormatBool(x))
+			} else {
+				form.Set(k, map[bool]string{true: "1", false: "0"}[x])
+			}
 		default:
 			return "", fmt.Errorf("field %q has an unsupported type", k)
 		}

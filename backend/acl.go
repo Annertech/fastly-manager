@@ -31,24 +31,55 @@ var reEntryID = regexp.MustCompile(`^[A-Za-z0-9]{1,64}$`)
 // JSON values, cut down to these fields.
 var aclEntryFields = []string{"id", "ip", "subnet", "negated", "comment", "created_at"}
 
-// GET .../services/{sid}/acls/{aclId}/entries: every entry, all pages.
-func (p *API) listACLEntries(w http.ResponseWriter, _ *http.Request, c svcCtx, m []string) {
+// pagedList reads every page of a Fastly list endpoint (?page=&per_page=)
+// and returns the items cut down to fields.
+func (p *API) pagedList(w http.ResponseWriter, tok, path string, fields []string) {
 	out := []map[string]json.RawMessage{}
 	for page := 1; page <= aclMaxPages; page++ {
 		var list []map[string]json.RawMessage
 		q := url.Values{"page": {strconv.Itoa(page)}, "per_page": {strconv.Itoa(aclPageSize)}}
-		if err := p.getJSON(c.tok, "/service/"+url.PathEscape(c.sid)+"/acl/"+url.PathEscape(m[3])+"/entries?"+q.Encode(), &list); err != nil {
+		if err := p.getJSON(tok, path+"?"+q.Encode(), &list); err != nil {
 			writeUpstreamErr(w, err)
 			return
 		}
 		for _, e := range list {
-			out = append(out, project(e, aclEntryFields))
+			out = append(out, project(e, fields))
 		}
 		if len(list) < aclPageSize {
 			break
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// batchPatch sends a validated JSON batch to Fastly, writes the audit line
+// (detail must never contain secrets) and passes Fastly's answer on.
+func (p *API) batchPatch(w http.ResponseWriter, c svcCtx, upPath, action, detail string, body []byte) {
+	resp, err := p.upstream(c.tok, "PATCH", upPath, "application/json", bytes.NewReader(body))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "Fastly API unreachable: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	log.Printf("AUDIT [%s] %-30s PATCH %s %s -> %d", c.acct.Name, action, upPath, detail, resp.StatusCode)
+	if v := resp.Header.Get("Content-Type"); v != "" {
+		w.Header().Set("Content-Type", v)
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
+}
+
+// tooMany caps a list of validation errors for the message.
+func tooMany(bad []string) string {
+	if len(bad) > 20 {
+		bad = append(bad[:20], fmt.Sprintf("… and %d more", len(bad)-20))
+	}
+	return strings.Join(bad, "; ")
+}
+
+// GET .../services/{sid}/acls/{aclId}/entries: every entry, all pages.
+func (p *API) listACLEntries(w http.ResponseWriter, _ *http.Request, c svcCtx, m []string) {
+	p.pagedList(w, c.tok, "/service/"+url.PathEscape(c.sid)+"/acl/"+url.PathEscape(m[3])+"/entries", aclEntryFields)
 }
 
 type aclAdd struct {
@@ -150,24 +181,10 @@ func (p *API) updateACLEntries(w http.ResponseWriter, r *http.Request, c svcCtx,
 		ops = append(ops, aclBatchOp{Op: "delete", ID: id})
 	}
 	if len(bad) > 0 {
-		if len(bad) > 20 {
-			bad = append(bad[:20], fmt.Sprintf("… and %d more", len(bad)-20))
-		}
-		writeErr(w, http.StatusBadRequest, "invalid entries: "+strings.Join(bad, "; "))
+		writeErr(w, http.StatusBadRequest, "invalid entries: "+tooMany(bad))
 		return
 	}
 	body, _ := json.Marshal(map[string]any{"entries": ops})
 	upPath := "/service/" + url.PathEscape(c.sid) + "/acl/" + url.PathEscape(m[3]) + "/entries"
-	resp, err := p.upstream(c.tok, "PATCH", upPath, "application/json", bytes.NewReader(body))
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "Fastly API unreachable: "+err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	log.Printf("AUDIT [%s] %-30s PATCH %s +%d -%d -> %d", c.acct.Name, "update ACL entries (live)", upPath, len(in.Add), len(in.Remove), resp.StatusCode)
-	if v := resp.Header.Get("Content-Type"); v != "" {
-		w.Header().Set("Content-Type", v)
-	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
+	p.batchPatch(w, c, upPath, "update ACL entries (live)", fmt.Sprintf("+%d -%d", len(in.Add), len(in.Remove)), body)
 }

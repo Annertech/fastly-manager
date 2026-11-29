@@ -37,6 +37,11 @@ ACLs and traffic across several Fastly API tokens.
 - **ACLs (IP lists)**: listed under the snippets of each version.
   - Add IPs or CIDR ranges (paste many at once) or remove them. Entries are versionless like dynamic snippets, so changes reach live traffic at once, after a confirmation.
   - Create or delete an ACL in a draft version.
+- **Dictionaries (edge dictionaries)**: listed under the ACLs of each version.
+  - Change values live (e.g. rate limits such as `BotLimit`), add or remove keys, after a confirmation that shows old → new.
+    Each key shows which snippets use it. Write-only dictionaries list keys but never values.
+  - Create or delete a dictionary in a draft version. The audit log records keys, never values.
+- **Security status** on the Traffic page: whether Next-Gen WAF, Bot Management and DDoS Protection are on, and what this token can read of them (see below).
 - **Bot-rule templates**: "Start from template" when creating a snippet in a draft. Templates cover empty or scraper User-Agents, AI crawlers, countries, ASNs, IPs in an ACL, and probes for `.env`/`.git`/WordPress files.
 - An **audit log** of every change is written to `audit.log` in the app's data folder (server mode logs it to stderr).
 
@@ -137,6 +142,21 @@ Shares are more reliable than raw rates over short windows, because traffic chan
 - Activation times come from Fastly's event log. If a token cannot read the event log, the app uses the version's last-updated time and marks it `≈`. In that case, click the chart where the change starts to compare at that exact point.
 - If a token cannot read stats at all, the page says so. Live (real-time) data may still work.
 
+## Security status
+
+The Traffic page asks Fastly, per service, about three security products and shows one of **On**, **Off**, **No access** or **Error** for each:
+
+- **Next-Gen WAF.**
+  - If the service has the Fastly NGWAF product, the card shows its workspace, mode, traffic share and the sources it flagged in the last 7 days. This needs a token that can read the NGWAF workspace.
+  - Many services (for example those run by Upsun) use the older **edge integration** instead. The app recognises it by `ngwaf_config_*` snippets and an `Edge_Security` dictionary, whose `Enabled` item is the percentage of requests sent to the WAF.
+  - That setup's rules and blocked requests live in the Signal Sciences dashboard, which a Fastly token cannot read. The card says so and links to `Edge_Security`.
+- **Bot Management**: on or off, and whether ContentGuard is on.
+- **DDoS Protection**: its mode and the attacks of the last 30 days.
+  - In **log** mode attacks are detected but not blocked; **block** mitigates them.
+  - The card also shows how many requests the stats counted as attack traffic in log mode.
+
+Service-scoped tokens are often refused these product APIs; the card then shows **No access** with Fastly's answer. Results are cached for 5 minutes; **Refresh** on the Traffic page asks again.
+
 ## Web / Docker mode (optional)
 
 The same UI also runs as a local web app, for a shared server or if you
@@ -175,14 +195,16 @@ front of it. Anyone who can reach the page can activate configuration.
 - The desktop app opens no network port. The UI calls the backend in-process.
 - Only a fixed allowlist of Fastly endpoints is reachable:
   - service list and details, versions, snippets, clone, validate, activate, generated VCL, and `tokens/self`
-  - ACLs and their entries
+  - ACLs and their entries, edge dictionaries and their items
   - read-only traffic stats (historical, real-time) and version activations from the event log
+  - read-only security product status: enablement and configuration of NGWAF, Bot Management and DDoS Protection,
+    the NGWAF workspace and its events, and DDoS Protection events
 
   Backends, domains, purging and so on cannot be touched. Stats parameters are validated and rebuilt by the
   backend, and responses are cut down to the fields the UI uses.
 - A service restriction on an account is enforced by the backend, not just
   hidden in the UI. Read-only accounts are refused writes on the backend,
-  including ACL entry changes.
+  including ACL entry and dictionary item changes.
 - Web mode adds CSRF protection (a required custom header), a `Host`
   allowlist, and optional basic auth.
 
@@ -191,7 +213,8 @@ front of it. Anyone who can reach the page can activate configuration.
 ```
 main.go, app.go      desktop entry (Wails); app.go holds the methods bound into the UI
 backend/             API, account store, keychain/file vaults, web-mode middleware,
-                     traffic stats (stats.go), ACL entries (acl.go)
+                     traffic stats (stats.go), ACL entries (acl.go), dictionary items
+                     (dictionaries.go), security product status (security.go)
 frontend/            plain HTML/CSS/JS, no build step (dashboard.js = Traffic page,
                      templates.js = snippet templates)
 cmd/server/          web/Docker entry

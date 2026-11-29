@@ -24,7 +24,7 @@ const DASH_SECURITY = [
   ['bot_challenges_failed', 'Bot challenges failed'],
   ['ngwaf_requests_blocked_count', 'Next-Gen WAF blocked'],
   ['ddos_protection_requests_detect_count', 'DDoS detected'],
-  ['ddos_protection_requests_detect_preview_count', 'DDoS detected (preview mode)'],
+  ['ddos_protection_requests_detect_preview_count', 'DDoS detected (log mode, not blocked)'],
   ['waf_blocked', 'WAF blocked'],
 ];
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -34,6 +34,7 @@ const D = {
   key: null, loadedAt: 0, grid: null, err: '', loading: false,
   acts: null, actsKey: null,
   rules: null, rulesKey: null,
+  sec: null, secKey: null,   // security products (backend /security)
   split: null,           // comparison point (unix seconds), null = default
   splitPicked: false,    // true when clicked on a chart
   live: false, liveGen: 0, liveRunning: false, liveData: new Map(), liveEnd: 0, liveDelay: 0, liveErr: '',
@@ -185,10 +186,11 @@ async function dashLoad(force) {
   const now = Math.floor(Date.now() / 1000);
   const from = Math.floor((now - range.secs) / step) * step;
   D.loading = true;
-  const [st, acts, rules] = await Promise.allSettled([
+  const [st, acts, rules, sec] = await Promise.allSettled([
     api('GET', `${svc()}/stats?from=${from}&to=${now}&by=${range.by}`),
     !force && D.actsKey === verKey && D.acts ? D.acts : api('GET', svc() + '/activations'),
     !force && D.rulesKey === verKey && D.rules ? D.rules : dashLoadRules(),
+    !force && D.secKey === verKey && D.sec ? D.sec : api('GET', svc() + '/security' + (force ? '?fresh=1' : '')),
   ]);
   if (dashSvcKey() !== svcKey || dashRange().id !== range.id) return;
   D.loading = false;
@@ -201,9 +203,11 @@ async function dashLoad(force) {
   else { D.acts = null; D.actsKey = null; }
   if (rules.status === 'fulfilled') { D.rules = rules.value; D.rulesKey = verKey; }
   else D.rules = { error: rules.reason.message, rules: [] };
+  if (sec.status === 'fulfilled') { D.sec = sec.value; D.secKey = verKey; }
+  else { D.sec = { error: sec.reason.message }; D.secKey = null; }
 }
 
-function dashInvalidate() { D.loadedAt = 0; D.actsKey = null; D.rulesKey = null; }
+function dashInvalidate() { D.loadedAt = 0; D.actsKey = null; D.rulesKey = null; D.secKey = null; }
 
 // ---------- render ----------
 async function renderDashboard(force) {
@@ -269,6 +273,7 @@ function dashDraw(state) {
   const acts = dashActivations().filter((x) => x.at >= g.times[0] && x.at <= (g.to || lastEnd));
   const split = dashSplit(g, acts);
   body.append(dashKPIs(g, m));
+  body.append(dashSecurity(g));
   body.append(dashCompare(g, m, acts, split));
   // Activations newer than the last complete bucket have no place on the charts yet.
   const markers = { acts: acts.filter((x) => x.at <= lastEnd), split: split && split.t <= lastEnd ? split.t : null };
@@ -535,6 +540,104 @@ function dashRules(g) {
     h('thead', {}, h('tr', {}, h('th', {}, 'Rule'), h('th', {}, 'Code'), h('th', {}, 'Count in range'), h('th', {}, 'Over time'), h('th', {}, 'Notes'))), tbody));
   if (R.silent) card.append(h('p', { class: 'sub' }, `${R.silent} other snippet(s) return no status code of their own.`));
   return card;
+}
+
+// ---------- security products ----------
+const SEC_STATUS = {
+  enabled: ['ok', 'On'], not_enabled: ['', 'Off'], no_access: ['warn', 'No access'], error: ['err', 'Error'],
+};
+function secChip(st) {
+  const [cls, label] = SEC_STATUS[st] || ['', st || '?'];
+  return h('span', { class: 'badge ' + cls }, label);
+}
+const looksLikeTime = (v) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v);
+// A small table of scalar records whose field names Fastly does not fully document.
+function secTable(rows, prefer) {
+  const keys = [...new Set([...prefer.filter((k) => rows.some((r) => k in r)), ...rows.flatMap((r) => Object.keys(r))])]
+    .filter((k) => k !== 'service_id' && k !== 'id').slice(0, 7);
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'rule-table' },
+    h('thead', {}, h('tr', {}, keys.map((k) => h('th', {}, k.replace(/_/g, ' '))))),
+    h('tbody', {}, rows.map((r) => h('tr', {}, keys.map((k) => h('td', {}, r[k] == null ? '' : looksLikeTime(r[k]) ? fmtDate(r[k]) : String(r[k]))))))));
+}
+
+function dashSecurity(g) {
+  const card = h('section', { class: 'card security' });
+  const sec = D.sec;
+  card.append(h('div', { class: 'card-head' }, h('h2', {}, 'Security products'),
+    h('span', { class: 'sub' }, sec && sec.checked_at ? `checked ${fmtDate(sec.checked_at)}` : '')));
+  if (!sec) { card.append(h('div', { class: 'spin' }, 'Checking…')); return card; }
+  if (sec.error) { card.append(h('div', { class: 'banner err' }, 'Could not check security products: ' + sec.error)); return card; }
+  const row = (name, st, ...detail) => h('li', {}, h('div', { class: 'sec-head' }, secChip(st), h('strong', {}, name)), ...detail);
+  const why = (p) => p.msg && h('div', { class: 'sub wrap' }, p.msg);
+  const ul = h('ul', { class: 'sec-list' });
+
+  // Next-Gen WAF: the product on this service, or the legacy edge integration.
+  const ng = sec.ngwaf || {}, legacy = ng.legacy_edge || {};
+  const ngDetail = [];
+  if (ng.status === 'enabled') {
+    const cfg = ng.config || {}, ws = ng.workspace || {}, wd = ws.data || {};
+    const ramp = cfg.traffic_ramp ?? cfg['configuration.traffic_ramp'];
+    ngDetail.push(h('div', { class: 'wrap' }, ws.status === 'ok'
+      ? `Workspace "${wd.name || cfg.workspace_id}" in ${wd.mode || '?'} mode${ramp != null ? `, inspecting ${ramp}% of requests` : ''}.`
+      : `Enabled${ramp != null ? ` for ${ramp}% of requests` : ''}, but this token cannot read its workspace${ws.msg ? ` (${ws.msg})` : ''}.`));
+    const ev = ng.events || {};
+    if (ev.status === 'ok' && ev.data.length) {
+      ngDetail.push(h('div', { class: 'sub' }, 'Flagged sources, last 7 days:'), secTable(ev.data.map((e) => ({
+        ...e, signals: Object.keys(e).filter((k) => k.startsWith('reasons.')).map((k) => `${k.slice(8)} ${e[k]}`).join(', '),
+      })).map((e) => Object.fromEntries(Object.entries(e).filter(([k]) => !k.startsWith('reasons.')))), ['source', 'country', 'signals', 'request_count', 'action', 'created_at', 'expires_at']));
+    } else if (ev.status === 'ok') ngDetail.push(h('div', { class: 'sub' }, 'No flagged sources in the last 7 days.'));
+    else if (ev.status) ngDetail.push(h('div', { class: 'sub wrap' }, `Events: ${SEC_STATUS[ev.status] ? SEC_STATUS[ev.status][1] : ev.status}${ev.msg ? ` (${ev.msg})` : ''}`));
+  }
+  if (legacy.detected) {
+    const found = [...(legacy.snippets || []), legacy.dictionary].filter(Boolean).join(', ');
+    ngDetail.push(h('div', { class: 'wrap' },
+      'Runs through the Next-Gen WAF edge integration (found in active v', String(legacy.version), `: ${found}). `,
+      legacy.enabled != null ? [`Edge_Security "Enabled" = ${legacy.enabled}: `, h('strong', {}, `${legacy.enabled}% of requests are sent to the WAF`), '. '] : '',
+      'Its rules, signals and blocked requests live in the Signal Sciences dashboard, which a Fastly token cannot read. Ask Upsun for access to see them. ',
+      legacy.dictionary && h('button', { class: 'link', onclick: () => dashOpenDict(legacy.version, legacy.dictionary) }, `Open ${legacy.dictionary}`)));
+  }
+  if (!ngDetail.length) {
+    ngDetail.push(h('div', { class: 'wrap' }, ng.status === 'not_enabled' ? 'Not enabled on this service, and no edge integration found.'
+      : ng.status === 'no_access' ? 'This token cannot check it.' : 'Could not check.'), why(ng));
+  }
+  ul.append(row('Next-Gen WAF', legacy.detected && ng.status !== 'enabled' ? 'enabled' : ng.status, ...ngDetail));
+
+  // Bot Management.
+  const bot = sec.bot_management || {};
+  ul.append(row('Bot Management', bot.status,
+    h('div', { class: 'wrap' }, bot.status === 'enabled'
+      ? `Enabled. ContentGuard (pre-cache bot detection) is ${(bot.config || {}).contentguard || 'unknown'}.`
+      : bot.status === 'not_enabled' ? 'Not enabled on this service. The bot-rule templates and IP lists are the alternative.' : 'This token cannot check it.'),
+    bot.status !== 'enabled' && bot.status !== 'not_enabled' && why(bot)));
+
+  // DDoS Protection: mode, events, and the log-mode counter from the stats.
+  const dd = sec.ddos_protection || {};
+  const preview = dashSum(dashSeries(g, (r) => dn(r, 'ddos_protection_requests_detect_preview_count')));
+  const mode = (dd.config || {}).mode ?? (dd.config || {})['configuration.mode'];
+  const ddDetail = [h('div', { class: 'wrap' }, dd.status === 'enabled'
+    ? (mode === 'block' ? 'Mode: block. Detected attack traffic is mitigated.'
+      : mode === 'log' ? ['Mode: ', h('strong', {}, 'log'), '. Attacks are detected and recorded, but not blocked.']
+        : `Enabled, mode ${mode || 'unknown'}.`)
+    : dd.status === 'not_enabled' ? 'Not enabled on this service.' : 'This token cannot check the product settings.')];
+  if (preview > 0) ddDetail.push(h('div', { class: 'wrap' }, `In this range Fastly counted ${fmtN(preview)} requests as attack traffic without blocking them (log mode).`));
+  const ev = dd.events || {};
+  if (ev.status === 'ok' && ev.data.length) ddDetail.push(h('div', { class: 'sub' }, 'Attacks, last 30 days:'), secTable(ev.data, ['started_at', 'ended_at', 'max_rps', 'action']));
+  else if (ev.status === 'ok') ddDetail.push(h('div', { class: 'sub' }, 'No attack events in the last 30 days.'));
+  else if (ev.status) ddDetail.push(h('div', { class: 'sub wrap' }, `Attack events: ${SEC_STATUS[ev.status] ? SEC_STATUS[ev.status][1] : ev.status}${ev.msg ? ` (${ev.msg})` : ''}`));
+  if (dd.status !== 'enabled' && dd.status !== 'not_enabled') ddDetail.push(why(dd));
+  ul.append(row('DDoS Protection', dd.status, ...ddDetail));
+
+  card.append(ul);
+  return card;
+}
+
+async function dashOpenDict(version, name) {
+  S.view = 'snippets';
+  store.set('view', S.view);
+  await guarded(() => selectVersion(version, 'dict:' + name));
+  S.tab = 'editor';
+  renderView();
+  renderTab();
 }
 
 async function dashOpenSnippet(version, name) {

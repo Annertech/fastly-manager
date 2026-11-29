@@ -30,11 +30,13 @@ type env struct {
 	srv   *httptest.Server
 	store *Store
 	dir   string
+	fake  *fakefastly.Fake
 }
 
 func setup(t *testing.T, opts Options) *env {
 	t.Helper()
-	up := httptest.NewServer(fakefastly.Demo("tok"))
+	fake := fakefastly.Demo("tok")
+	up := httptest.NewServer(fake)
 	t.Cleanup(up.Close)
 	dir := t.TempDir()
 	store, err := OpenStore(dir, NewFileVault(dir))
@@ -45,7 +47,7 @@ func setup(t *testing.T, opts Options) *env {
 	assets := fstest.MapFS{"index.html": {Data: []byte("<title>Fastly Manager</title>")}}
 	s := httptest.NewServer(WebHandler(NewAPI(store, opts), assets, WebSecurity{AllowedHosts: []string{"127.0.0.1"}}))
 	t.Cleanup(s.Close)
-	return &env{t, s, store, dir}
+	return &env{t, s, store, dir, fake}
 }
 
 func (e *env) call(method, path, body string, hdr ...string) (int, string) {
@@ -552,5 +554,188 @@ func TestACL(t *testing.T) {
 	g := setup(t, Options{CanManage: true, ReadOnly: true})
 	ga := g.addAccount(`{"name":"A","token":"tok"}`)
 	code, body = g.call("PATCH", "/api/accounts/"+ga+"/services/"+sid+"/acls/"+acls[0].ID+"/entries", `{"add":[{"value":"192.0.2.9"}]}`)
+	must(t, 403, code, body)
+}
+
+func TestSecurity(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	type probe struct {
+		Status, Msg string
+		Config      map[string]any
+		Workspace   struct {
+			Status string
+			Data   map[string]any
+		}
+		Events struct {
+			Status string
+			Data   []map[string]any
+		}
+		LegacyEdge struct {
+			Detected bool
+			Snippets []string
+			Enabled  string
+		} `json:"legacy_edge"`
+	}
+	type result struct {
+		NGWAF probe `json:"ngwaf"`
+		Bot   probe `json:"bot_management"`
+		DDoS  probe `json:"ddos_protection"`
+	}
+	get := func(acct, service, query string) result {
+		t.Helper()
+		code, body := e.call("GET", "/api/accounts/"+acct+"/services/"+service+"/security"+query, "")
+		must(t, 200, code, body)
+		var r result
+		if err := json.Unmarshal([]byte(body), &r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	// www: no NGWAF product, but the legacy edge integration's markers; DDoS Protection in log mode.
+	r := get(a, sid, "")
+	if r.NGWAF.Status != "not_enabled" || !r.NGWAF.LegacyEdge.Detected || r.NGWAF.LegacyEdge.Enabled != "100" || len(r.NGWAF.LegacyEdge.Snippets) != 2 {
+		t.Fatalf("www ngwaf: %+v", r.NGWAF)
+	}
+	if r.DDoS.Status != "enabled" || r.DDoS.Config["mode"] != "log" || r.DDoS.Events.Status != "ok" || len(r.DDoS.Events.Data) != 2 {
+		t.Fatalf("www ddos: %+v", r.DDoS)
+	}
+	if r.Bot.Status != "not_enabled" {
+		t.Fatalf("www bot: %+v", r.Bot)
+	}
+
+	// api: NGWAF enabled with a readable workspace.
+	r = get(a, sidOther, "")
+	if r.NGWAF.Status != "enabled" || r.NGWAF.Workspace.Data["mode"] != "block" || len(r.NGWAF.Events.Data) != 2 || r.NGWAF.LegacyEdge.Detected {
+		t.Fatalf("api ngwaf: %+v", r.NGWAF)
+	}
+
+	// Cached for a few minutes; fresh=1 asks Fastly again.
+	e.fake.EnableProduct(sid, "bot_management", map[string]any{"contentguard": "on"})
+	if r = get(a, sid, ""); r.Bot.Status != "not_enabled" {
+		t.Fatalf("expected the cached answer: %+v", r.Bot)
+	}
+	if r = get(a, sid, "?fresh=1"); r.Bot.Status != "enabled" || r.Bot.Config["contentguard"] != "on" {
+		t.Fatalf("fresh: %+v", r.Bot)
+	}
+
+	// A service-scoped token is refused the products, and the card says so.
+	stage := e.addAccount(`{"name":"S","token":"tok-stage"}`)
+	r = get(stage, sidStage, "")
+	if r.NGWAF.Status != "no_access" || r.DDoS.Status != "no_access" || r.DDoS.Events.Status != "no_access" {
+		t.Fatalf("stage: %+v", r)
+	}
+	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sid + `"]}`)
+	code, body := e.call("GET", "/api/accounts/"+restricted+"/services/"+sidOther+"/security", "")
+	must(t, 403, code, body)
+}
+
+func TestDictionaries(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	base := "/api/accounts/" + a + "/services/" + sid
+
+	code, body := e.call("GET", base+"/versions/2/dictionaries", "")
+	must(t, 200, code, body)
+	var dicts []struct {
+		ID, Name  string
+		WriteOnly bool `json:"write_only"`
+	}
+	_ = json.Unmarshal([]byte(body), &dicts)
+	ids := map[string]string{}
+	for _, d := range dicts {
+		ids[d.Name] = d.ID
+	}
+	if len(dicts) != 3 || ids["rate_limits"] == "" || ids["origin_secrets"] == "" {
+		t.Fatalf("dictionaries: %s", body)
+	}
+	items := func(acct, name string) map[string]*string {
+		t.Helper()
+		code, body := e.call("GET", "/api/accounts/"+acct+"/services/"+sid+"/dictionaries/"+ids[name]+"/items", "")
+		must(t, 200, code, body)
+		var list []struct {
+			Key   string  `json:"item_key"`
+			Value *string `json:"item_value"`
+		}
+		_ = json.Unmarshal([]byte(body), &list)
+		out := map[string]*string{}
+		for _, it := range list {
+			out[it.Key] = it.Value
+		}
+		return out
+	}
+	if got := items(a, "rate_limits"); got["BotLimit"] == nil || *got["BotLimit"] != "30" {
+		t.Fatalf("rate_limits: %v", got)
+	}
+	if got := items(a, "origin_secrets"); len(got) != 1 || got["shared_key"] != nil {
+		t.Fatal("a write-only dictionary must list keys without values")
+	}
+
+	var audit bytes.Buffer
+	log.SetOutput(&audit)
+	defer log.SetOutput(os.Stderr)
+	itemsPath := base + "/dictionaries/" + ids["rate_limits"] + "/items"
+	code, body = e.call("PATCH", itemsPath, `{"upsert":[{"key":"BotLimit","value":"40"},{"key":"NewKey","value":"x"}]}`)
+	must(t, 200, code, body)
+	code, body = e.call("PATCH", itemsPath, `{"delete":["NewKey"]}`)
+	must(t, 200, code, body)
+	if got := items(a, "rate_limits"); *got["BotLimit"] != "40" || got["NewKey"] != nil {
+		t.Fatalf("after update: %v", got)
+	}
+	code, body = e.call("PATCH", base+"/dictionaries/"+ids["origin_secrets"]+"/items", `{"upsert":[{"key":"shared_key","value":"TOPSECRETVALUE"}]}`)
+	must(t, 200, code, body)
+	logged := audit.String()
+	if !strings.Contains(logged, "update dictionary items (live)") || !strings.Contains(logged, `"BotLimit"`) ||
+		strings.Contains(logged, "TOPSECRETVALUE") || strings.Contains(logged, `"40"`) || strings.Contains(logged, " tok ") {
+		t.Fatalf("audit log: %s", logged)
+	}
+
+	many := make([]string, 1001)
+	for i := range many {
+		many[i] = `"k` + strconv.Itoa(i) + `"`
+	}
+	for _, bad := range []string{
+		`{"upsert":[{"key":"","value":"x"}]}`,
+		`{"upsert":[{"key":"` + strings.Repeat("k", 257) + `","value":"x"}]}`,
+		`{"upsert":[{"key":"a","value":"` + strings.Repeat("v", 8001) + `"}]}`,
+		`{"upsert":[{"key":"a\tb","value":"x"}]}`,
+		`{"upsert":[{"key":"a","value":"x","extra":1}]}`,
+		`{"delete":[` + strings.Join(many, ",") + `]}`,
+		`{}`,
+	} {
+		code, body = e.call("PATCH", itemsPath, bad)
+		must(t, 400, code, bad[:min(len(bad), 60)]+" "+body)
+	}
+
+	// Versioned containers: only in drafts.
+	code, body = e.call("POST", base+"/versions/3/dictionaries", `{"name":"new_table","write_only":true}`)
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"write_only":true`) {
+		t.Fatalf("create: %s", body)
+	}
+	code, body = e.call("POST", base+"/versions/2/dictionaries", `{"name":"other"}`)
+	must(t, 400, code, body)
+	code, body = e.call("DELETE", base+"/versions/3/dictionaries/new_table", "")
+	must(t, 200, code, body)
+	code, body = e.call("GET", base+"/versions/2/vcl", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "table rate_limits") || strings.Contains(body, "TOPSECRETVALUE") {
+		t.Fatalf("generated VCL: %.400s", body)
+	}
+
+	// Read-only accounts can look but not change; restrictions apply.
+	ro := e.addAccount(`{"name":"RO","token":"tok","read_only":true}`)
+	if got := items(ro, "rate_limits"); *got["BotLimit"] != "40" {
+		t.Fatal("read-only list")
+	}
+	code, body = e.call("PATCH", strings.Replace(itemsPath, a, ro, 1), `{"upsert":[{"key":"BotLimit","value":"1"}]}`)
+	must(t, 403, code, body)
+	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sidOther + `"]}`)
+	code, body = e.call("PATCH", strings.Replace(itemsPath, a, restricted, 1), `{"upsert":[{"key":"BotLimit","value":"1"}]}`)
+	must(t, 403, code, body)
+	g := setup(t, Options{CanManage: true, ReadOnly: true})
+	ga := g.addAccount(`{"name":"A","token":"tok"}`)
+	code, body = g.call("PATCH", "/api/accounts/"+ga+"/services/"+sid+"/dictionaries/"+ids["rate_limits"]+"/items", `{"upsert":[{"key":"BotLimit","value":"1"}]}`)
 	must(t, 403, code, body)
 }

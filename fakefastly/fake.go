@@ -33,6 +33,7 @@ type Version struct {
 	UpdatedAt string `json:"updated_at"`
 	snippets  []*Snippet
 	acls      []aclRef
+	dicts     []dictRef
 }
 
 type service struct {
@@ -63,12 +64,17 @@ type Fake struct {
 	order      []string
 	dynamic    map[string]string // dynamic snippet id -> live content
 	aclEntries map[string][]*ACLEntry
+	dictItems  map[string][]*DictItem
+	products   map[string]map[string]map[string]any // service -> product -> configuration
+	workspaces map[string]*workspace
+	ddosEvents []map[string]any
 	seq        int
 }
 
 // New returns an empty fake that accepts token with global scope.
 func New(token string) *Fake {
-	f := &Fake{tokens: map[string]TokenInfo{}, services: map[string]*service{}, dynamic: map[string]string{}, aclEntries: map[string][]*ACLEntry{}}
+	f := &Fake{tokens: map[string]TokenInfo{}, services: map[string]*service{}, dynamic: map[string]string{}, aclEntries: map[string][]*ACLEntry{},
+		dictItems: map[string][]*DictItem{}, products: map[string]map[string]map[string]any{}, workspaces: map[string]*workspace{}}
 	f.AddToken(token, TokenInfo{Name: "default", Scope: "global"})
 	return f
 }
@@ -135,7 +141,8 @@ func (f *Fake) cloneLocked(svc *service, src *Version) *Version {
 		}
 		nv.snippets = append(nv.snippets, &c)
 	}
-	nv.acls = append([]aclRef(nil), src.acls...) // same ACL ids: entries are shared across versions
+	nv.acls = append([]aclRef(nil), src.acls...) // same ids: entries and items are shared across versions
+	nv.dicts = append([]dictRef(nil), src.dicts...)
 	svc.versions = append(svc.versions, nv)
 	return nv
 }
@@ -224,6 +231,9 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	m := r.Method
 
+	if f.security(w, r, tok, seg) { // security.go
+		return
+	}
 	// Traffic and event log (fake data, see traffic.go).
 	switch {
 	case len(seg) == 1 && seg[0] == "events" && m == "GET":
@@ -303,6 +313,9 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(rest) == 3 && rest[0] == "acl" && rest[2] == "entries":
 		f.aclEntriesHandler(w, r, seg[1], svc, rest[1])
 		return
+	case len(rest) == 3 && rest[0] == "dictionary" && rest[2] == "items":
+		f.dictItemsHandler(w, r, seg[1], svc, rest[1])
+		return
 	}
 
 	if len(rest) < 2 || rest[0] != "version" {
@@ -349,6 +362,8 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"content": f.generate(v)})
 	case len(rest) >= 1 && rest[0] == "acl":
 		f.aclHandler(w, r, seg[1], v, rest[1:], locked)
+	case len(rest) >= 1 && rest[0] == "dictionary":
+		f.dictHandler(w, r, seg[1], v, rest[1:], locked)
 	case len(rest) == 1 && rest[0] == "snippet" && m == "GET":
 		out := v.snippets
 		if out == nil {
@@ -474,6 +489,9 @@ func (f *Fake) generate(v *Version) string {
 	for _, a := range v.acls {
 		b.WriteString(f.aclVCL(a))
 	}
+	for _, d := range v.dicts {
+		b.WriteString(f.dictVCL(d))
+	}
 	for _, s := range snips {
 		if s.Type == "init" {
 			fmt.Fprintf(&b, "# Snippet %s : %s\n%s\n\n", s.Name, s.Priority, body(s))
@@ -513,6 +531,20 @@ func Demo(token string) *Fake {
 	f.AddACLEntry(sid, acl, "203.0.113.0", 24, false, "scraper range (demo)")
 	f.AddACLEntry(sid, acl, "198.51.100.23", -1, false, "credential stuffing (demo)")
 	f.AddACLEntry(sid, acl, "2001:db8:bad::", 48, false, "")
+	limits := f.AddDictionary(sid, 2, "rate_limits", false)
+	f.SetDictItem(sid, limits, "BotLimit", "30")
+	f.SetDictItem(sid, limits, "UserLimit", "200")
+	f.AddSnippet(sid, 2, "Rate limit bots", "recv", 60, false, "# Requests per 10 s before a client is limited, from the rate_limits dictionary.\n"+
+		"if (req.http.User-Agent ~ \"(?i)bot|crawl|spider\") {\n  set req.http.X-Limit = table.lookup(rate_limits, \"BotLimit\", \"30\");\n} else {\n"+
+		"  set req.http.X-Limit = table.lookup(rate_limits, \"UserLimit\", \"200\");\n}\n"+
+		"if (fastly.ff.visits_this_service == 0 && ratelimit.check_rate(client.ip, rc_clients, 1, 10, std.atoi(req.http.X-Limit), pb_clients, 2m)) {\n  error 429 \"Too Many Requests\";\n}")
+	edge := f.AddDictionary(sid, 2, "Edge_Security", false)
+	f.SetDictItem(sid, edge, "Enabled", "100")
+	secrets := f.AddDictionary(sid, 2, "origin_secrets", true)
+	f.SetDictItem(sid, secrets, "shared_key", "demo-not-a-real-secret")
+	// Markers the legacy Next-Gen WAF edge integration adds to a delivery service.
+	f.AddSnippet(sid, 2, "ngwaf_config_init", "init", 0, true, "# Managed by the Next-Gen WAF edge integration (demo)")
+	f.AddSnippet(sid, 2, "ngwaf_config_deliver", "deliver", 9000, true, "# Managed by the Next-Gen WAF edge integration (demo)")
 	f.SetComment(sid, 2, "Bot blocking + dynamic IP blocklist")
 	f.ActivateAt(sid, 2, t.Add(-5*time.Hour))
 	f.Clone(sid, 2)
@@ -528,6 +560,8 @@ func Demo(token string) *Fake {
 	f.AddService(sid3, "stage.client2.example (demo)")
 	f.AddSnippet(sid3, 1, "Basic auth on stage", "recv", 1, false, "if (!req.http.Authorization) {\n  error 401 \"Restricted\";\n}")
 	f.ActivateAt(sid3, 1, t.Add(-10*24*time.Hour))
+
+	f.seedSecurity(sid, sid2, t)
 
 	// Extra demo tokens: read-only, and one scoped to a single service (like a service-scoped token).
 	f.AddToken(token+"-readonly", TokenInfo{Name: "read only", Scope: "global:read"})

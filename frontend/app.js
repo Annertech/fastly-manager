@@ -33,6 +33,7 @@ const S = {
   readOnly: false, dirty: false, tab: 'editor', view: 'snippets',
   acls: [], acl: null, // ACLs of the selected version; acl = selected ACL name
   aclCache: {},     // version number -> ACL list (locked versions only)
+  dicts: [], dict: null, dictCache: {}, // the same for edge dictionaries
   cache: {},        // version number -> snippet list (locked versions only)
   dyn: {},          // dynamic snippet id -> live content
   changesBase: null, changesMode: 'snippets',
@@ -131,6 +132,7 @@ async function confirmDiscard() {
   if (!S.dirty) return true;
   if (!(await ask('You have unsaved changes in the editor. Discard them?', { title: 'Unsaved changes', ok: 'Discard', danger: true }))) return false;
   S.aclDraft = null;
+  S.dictDraft = null;
   setDirty(false);
   return true;
 }
@@ -168,7 +170,7 @@ function fmtDate(s) {
   return isNaN(d) ? s : d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 // The selection as one value: a snippet name, or "acl:<name>" for an ACL.
-const selToken = () => (S.acl ? 'acl:' + S.acl : S.sel);
+const selToken = () => (S.acl ? 'acl:' + S.acl : S.dict ? 'dict:' + S.dict : S.sel);
 function setHash() {
   const parts = [S.aid, S.sid, S.v, S.sel === NEW ? null : selToken()].filter((x) => x != null);
   history.replaceState(null, '', '#/' + parts.map((p) => encodeURIComponent(p)).join('/'));
@@ -183,6 +185,13 @@ function setHash() {
 function readHash() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch { return ''; } });
   return { aid: parts[0] || null, sid: parts[1] || null, v: parts[2] ? Number(parts[2]) : null, sel: parts[3] || null };
+}
+async function dictsOf(n) {
+  const v = S.versions.find((x) => x.number === n);
+  if (v && v.locked && S.dictCache[n]) return S.dictCache[n];
+  const list = await api('GET', ver(n) + '/dictionaries');
+  if (v && v.locked) S.dictCache[n] = list;
+  return list;
 }
 async function aclsOf(n) {
   const v = S.versions.find((x) => x.number === n);
@@ -436,6 +445,26 @@ function renderSnippets() {
     h('div', { class: 'sub' }, 'priority ' + s.priority)));
   }
   renderACLList(ul);
+  renderDictList(ul);
+}
+
+function renderDictList(ul) {
+  ul.append(h('li', { class: 'group row' },
+    h('span', { class: 'grow' }, 'Dictionaries'),
+    editable() && h('button', { class: 'link', title: 'Add an edge dictionary to this draft version', onclick: (e) => newDict(e.currentTarget) }, '+ New dictionary')));
+  if (S.dictError) { ul.append(h('li', { class: 'empty' }, 'Could not list dictionaries: ' + S.dictError)); return; }
+  if (!S.dicts.length) { ul.append(h('li', { class: 'empty' }, 'No dictionaries in this version.')); return; }
+  for (const d of [...S.dicts].sort((x, y) => x.name.localeCompare(y.name))) {
+    ul.append(h('li', {
+      class: 'item' + (d.name === S.dict ? ' sel' : ''), tabIndex: 0,
+      onclick: () => selectDict(d.name),
+      onkeydown: (e) => { if (e.key === 'Enter') selectDict(d.name); },
+    },
+    h('div', { class: 'row' }, h('span', { class: 'grow', title: d.name }, d.name),
+      isWriteOnly(d) && h('span', { class: 'badge', title: 'Values cannot be read back' }, 'write-only'),
+      h('span', { class: 'badge warn', title: 'Items change live traffic without a new version' }, 'live items')),
+    h('div', { class: 'sub' }, isEdgeSecurity(d) ? 'Next-Gen WAF edge settings' : 'key / value table')));
+  }
 }
 
 function renderACLList(ul) {
@@ -468,6 +497,7 @@ async function renderEditor() {
   }
   if (!S.v) { box.append(h('div', { class: 'placeholder' }, S.sid ? 'This service has no versions.' : 'Select a service.')); return; }
   if (S.acl) return renderACL(box);
+  if (S.dict) return renderDict(box);
   if (!S.sel) {
     box.append(h('div', { class: 'placeholder' },
       h('p', {}, 'Select a snippet on the left to view or edit it.'),
@@ -602,11 +632,12 @@ const entryNegated = (e) => String(e.negated) === '1' || e.negated === true;
 
 // Entries of an ACL are shared by every version that has it, so they are
 // live as soon as the active version has the ACL. Unknown counts as live.
-async function aclIsLive(a) {
+async function aclIsLive(a) { return liveInActive(aclsOf, a); }
+async function liveInActive(listOf, item) {
   const act = active();
   if (!act) return false;
   if (act.number === S.v) return true;
-  try { return (await aclsOf(act.number)).some((x) => x.id === a.id); } catch { return true; }
+  try { return (await listOf(act.number)).some((x) => x.id === item.id); } catch { return true; }
 }
 
 async function renderACL(box) {
@@ -711,7 +742,7 @@ async function reloadACLs(selectName) {
   delete S.aclCache[S.v];
   S.acls = await aclsOf(S.v);
   S.acl = selectName && S.acls.some((x) => x.name === selectName) ? selectName : null;
-  if (S.acl) S.sel = null;
+  if (S.acl) { S.sel = null; S.dict = null; }
   setDirty(false);
   await loadVersions();
   renderAll();
@@ -738,6 +769,178 @@ async function deleteACL(a, btn) {
     await api('DELETE', ver(S.v) + '/acls/' + encodeURIComponent(a.name));
     toast(`Deleted ACL "${a.name}" from v${S.v}`);
     await reloadACLs(null);
+  }, btn);
+}
+
+// ---------- rendering: dictionary editor ----------
+const dictPath = (d) => svc() + '/dictionaries/' + encodeURIComponent(d.id) + '/items';
+const isWriteOnly = (d) => d.write_only === true || String(d.write_only) === 'true' || String(d.write_only) === '1';
+const isEdgeSecurity = (d) => d.name.toLowerCase() === 'edge_security';
+const escapeRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const snippetText = (s) => s.content ?? S.dyn[s.id] ?? '';
+// Snippets of the selected version whose text matches re.
+const snippetsMatching = (re) => sortSnippets(S.snippets).filter((s) => re.test(snippetText(s)));
+const snippetLinks = (list) => list.map((s, i) => [i ? ', ' : '', h('button', { class: 'link', onclick: () => selectSnippet(s.name) }, s.name)]);
+
+async function renderDict(box) {
+  const d = S.dicts.find((x) => x.name === S.dict);
+  if (!d) { box.append(h('div', { class: 'placeholder' }, `Dictionary "${S.dict}" does not exist in v${S.v}.`)); return; }
+  const ro = S.readOnly, wo = isWriteOnly(d);
+  box.append(h('div', { class: 'title-row' }, h('h1', {}, d.name), h('span', { class: 'badge' }, 'Dictionary'),
+    h('span', { class: 'badge' }, 'v' + S.v), wo && h('span', { class: 'badge' }, 'write-only')));
+  const live = await liveInActive(dictsOf, d);
+  if (S.dict !== d.name || !box.isConnected) return;
+  if (!ro && live) {
+    box.append(h('div', { class: 'banner warn' }, h('strong', {}, 'Items are live.'),
+      h('span', { class: 'grow' }, 'Changing an item changes traffic immediately, without a new version, on every version that has this dictionary.')));
+  } else if (!ro) {
+    box.append(h('div', { class: 'banner info' }, h('span', { class: 'grow' },
+      'The active version does not have this dictionary yet. Items take effect when a version with it is activated; from then on, changes to them are live.')));
+  }
+  if (isEdgeSecurity(d)) {
+    box.append(h('div', { class: 'banner err' }, h('strong', {}, 'Next-Gen WAF edge settings.'),
+      h('span', { class: 'grow' }, 'This dictionary belongs to the Next-Gen WAF edge integration. Its "Enabled" item is the percentage of requests sent to the WAF; 0 stops WAF inspection for this service. Change it only together with whoever runs your WAF (Upsun).')));
+  }
+  const users = snippetsMatching(new RegExp('\\b' + escapeRe(d.name) + '\\b'));
+  box.append(h('p', { class: 'sub wrap' }, users.length ? ['Used by ', snippetLinks(users), ` in v${S.v}. Read an item in VCL with `] : `No snippet in v${S.v} mentions it. Read an item in VCL with `,
+    h('code', {}, `table.lookup(${d.name}, "key", "default")`), '.'));
+  if (wo) box.append(h('p', { class: 'sub wrap' }, 'Write-only: Fastly never returns the values, so only keys are listed. You can still set a new value or remove a key.'));
+
+  const list = h('div', { class: 'spin' }, 'Loading items…');
+  box.append(list);
+  let items;
+  try { items = await api('GET', dictPath(d)); } catch (e) { list.replaceWith(h('div', { class: 'banner err' }, 'Could not load items: ' + e.message)); return; }
+  if (S.dict !== d.name || !box.isConnected) return;
+  items.sort((x, y) => String(x.item_key).localeCompare(String(y.item_key)));
+
+  // Unsaved edits survive re-renders, and count as unsaved changes.
+  if (!S.dictDraft || S.dictDraft.dict !== d.name) S.dictDraft = { dict: d.name, edits: {}, newKey: '', newValue: '' };
+  const draft = S.dictDraft;
+  const syncDirty = () => setDirty(Object.keys(draft.edits).length > 0 || !!draft.newKey.trim());
+
+  const filter = h('input', { type: 'search', placeholder: 'Filter', 'aria-label': 'Filter items' });
+  const rows = items.map((it) => {
+    const key = String(it.item_key), old = it.item_value == null ? null : String(it.item_value);
+    const input = h('input', { type: 'text', class: 'mono', value: key in draft.edits ? draft.edits[key] : old ?? '', disabled: ro, spellcheck: false,
+      placeholder: wo ? 'hidden (write-only): type a new value' : '', 'aria-label': `Value of ${key}` });
+    const save = h('button', { class: 'small primary', disabled: !(key in draft.edits) }, 'Save');
+    const changed = () => (wo ? input.value !== '' : input.value !== (old ?? ''));
+    input.addEventListener('input', () => {
+      if (changed()) draft.edits[key] = input.value; else delete draft.edits[key];
+      save.disabled = !changed();
+      syncDirty();
+    });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !save.disabled) save.click(); });
+    save.addEventListener('click', () => guarded(() => setDictItem(d, key, wo ? null : old, input.value, live, false), save));
+    const usedIn = snippetsMatching(new RegExp('["\']' + escapeRe(key) + '["\']'));
+    return h('tr', { 'data-q': (key + ' ' + (old ?? '')).toLowerCase() },
+      h('td', { class: 'mono' }, key),
+      h('td', { class: 'dict-value' }, input),
+      h('td', { class: 'sub wrap' }, usedIn.length ? snippetLinks(usedIn) : '—'),
+      h('td', { class: 'nowrap' }, !ro && [save, ' ', h('button', { class: 'small danger', onclick: (ev) => removeDictItem(d, key, live, ev.currentTarget) }, 'Remove')]));
+  });
+  filter.addEventListener('input', () => {
+    const q = filter.value.trim().toLowerCase();
+    rows.forEach((r) => { r.hidden = !!q && !r.dataset.q.includes(q); });
+  });
+  if (!ro) {
+    const k = h('input', { type: 'text', class: 'mono', placeholder: 'new key', value: draft.newKey, maxLength: 256, spellcheck: false, 'aria-label': 'New key' });
+    const v = h('input', { type: 'text', class: 'mono', placeholder: 'value', value: draft.newValue, spellcheck: false, 'aria-label': 'New value' });
+    const add = h('button', { class: 'small primary', disabled: !draft.newKey.trim() }, 'Add');
+    const keep = () => { draft.newKey = k.value; draft.newValue = v.value; add.disabled = !k.value.trim(); syncDirty(); };
+    k.addEventListener('input', keep);
+    v.addEventListener('input', keep);
+    add.addEventListener('click', () => guarded(async () => {
+      const key = k.value.trim();
+      const exists = items.find((it) => String(it.item_key) === key);
+      await setDictItem(d, key, exists ? (exists.item_value ?? null) : undefined, v.value, live, true);
+    }, add));
+    rows.push(h('tr', { class: 'add-row' }, h('td', {}, k), h('td', { class: 'dict-value' }, v), h('td', { class: 'sub' }, 'new item'), h('td', {}, add)));
+  }
+  list.replaceWith(h('section', { class: 'acl-list' },
+    h('div', { class: 'toolbar' }, h('h2', {}, `${items.length} item${items.length === 1 ? '' : 's'}`), items.length > 8 && filter),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'acl-table dict-table' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Key'), h('th', {}, 'Value'), h('th', {}, 'Used in'), h('th', {}, ''))),
+      h('tbody', {}, rows)))));
+  if (editable()) {
+    box.append(h('div', { class: 'actions' }, h('span', { style: 'flex:1' }),
+      h('button', { class: 'danger', onclick: (e) => deleteDict(d, e.currentTarget) }, `Delete dictionary from draft v${S.v}`)));
+  }
+}
+
+// old: undefined = new key, null = hidden (write-only), else the current value.
+async function setDictItem(d, key, old, value, live, isNew) {
+  if (!key) throw new Error('Key is required.');
+  const wo = isWriteOnly(d);
+  const change = wo ? `${key}: new value (hidden)` : old === undefined ? `${key}: (new) → ${value}` : `${key}: ${old} → ${value}`;
+  const ok = await ask(`Set an item in dictionary "${d.name}" on ${acct().name} › ${svcName()}?\n\n${change}\n\n` +
+    (live ? 'This takes effect on live traffic immediately.' : 'The active version does not use this dictionary yet.') +
+    (isEdgeSecurity(d) ? '\nThis dictionary controls the Next-Gen WAF edge integration.' : ''),
+  live ? { title: 'Update live traffic', ok: 'Set live', danger: true } : { title: 'Set item', ok: 'Set' });
+  if (!ok) return;
+  await api('PATCH', dictPath(d), { upsert: [{ key, value }] });
+  toast(`Set "${key}" in "${d.name}"${live ? ' (live)' : ''}`);
+  if (S.dictDraft) {
+    delete S.dictDraft.edits[key];
+    if (isNew) { S.dictDraft.newKey = ''; S.dictDraft.newValue = ''; }
+    setDirty(Object.keys(S.dictDraft.edits).length > 0 || !!S.dictDraft.newKey.trim());
+  }
+  renderTab();
+}
+
+async function removeDictItem(d, key, live, btn) {
+  if (!(await ask(`Remove "${key}" from dictionary "${d.name}" on ${acct().name} › ${svcName()}?` +
+    (live ? '\n\nThis takes effect on live traffic immediately. VCL that reads it gets its default value.' : ''),
+  { title: live ? 'Update live traffic' : 'Remove item', ok: live ? 'Remove live' : 'Remove', danger: true }))) return;
+  await guarded(async () => {
+    await api('PATCH', dictPath(d), { delete: [key] });
+    toast(`Removed "${key}" from "${d.name}"${live ? ' (live)' : ''}`);
+    if (S.dictDraft) delete S.dictDraft.edits[key];
+    renderTab();
+  }, btn);
+}
+
+async function reloadDicts(selectName) {
+  delete S.dictCache[S.v];
+  S.dicts = await dictsOf(S.v);
+  S.dict = selectName && S.dicts.some((x) => x.name === selectName) ? selectName : null;
+  if (S.dict) { S.sel = null; S.acl = null; }
+  setDirty(false);
+  await loadVersions();
+  renderAll();
+}
+
+function newDict(btn) {
+  guarded(async () => {
+    if (!(await confirmDiscard())) return;
+    const name = h('input', { type: 'text', value: 'settings', spellcheck: false, 'aria-label': 'Dictionary name' });
+    const wo = h('input', { type: 'checkbox' });
+    modal(`New dictionary in draft v${S.v}`, [
+      h('div', { class: 'form' },
+        h('label', { class: 'f' }, 'Name', h('span', { class: 'sub' }, 'Letters, digits and underscores, starting with a letter. Read it in VCL with table.lookup(name, "key").'), name),
+        h('label', { class: 'check' }, wo, 'Write-only: values can be set but never read back (for secrets). This cannot be changed later.')),
+    ], [
+      { label: 'Cancel' },
+      { label: 'Create', class: 'primary', onclick: (b, close) => guarded(async () => {
+        const n = name.value.trim();
+        if (!/^[A-Za-z][A-Za-z0-9_]{0,254}$/.test(n)) throw new Error('Use letters, digits and underscores, starting with a letter.');
+        await api('POST', ver(S.v) + '/dictionaries', { name: n, write_only: wo.checked });
+        close();
+        toast(`Created dictionary "${n}" in v${S.v}. It reaches traffic when you activate the version.`);
+        await reloadDicts(n);
+      }, b) },
+    ]);
+    setTimeout(() => name.focus(), 0);
+  }, btn);
+}
+
+async function deleteDict(d, btn) {
+  if (!(await ask(`Delete dictionary "${d.name}" from draft v${S.v}?\n\nOther versions keep their copy. A snippet in v${S.v} that still uses it will fail validation.`,
+    { title: 'Delete dictionary', ok: 'Delete', danger: true }))) return;
+  await guarded(async () => {
+    await api('DELETE', ver(S.v) + '/dictionaries/' + encodeURIComponent(d.name));
+    toast(`Deleted dictionary "${d.name}" from v${S.v}`);
+    await reloadDicts(null);
   }, btn);
 }
 
@@ -935,6 +1138,7 @@ async function deleteAccount(a, btn, after) {
 function resetService() {
   S.sid = null; S.versions = []; S.v = null; S.snippets = []; S.sel = null; S.cache = {}; S.dyn = {}; S.changesBase = null;
   S.acls = []; S.acl = null; S.aclCache = {}; S.aclError = '';
+  S.dicts = []; S.dict = null; S.dictCache = {}; S.dictError = ''; S.dictDraft = null;
 }
 
 async function selectAccount(aid, sid, v, sel, force) {
@@ -1009,22 +1213,29 @@ async function selectVersion(n, sel, force) {
   if (!force && !(await confirmDiscard())) return;
   setDirty(false);
   S.v = n;
-  const [snips, acls] = await Promise.all([snippetsOf(n), aclsOf(n).catch((e) => e)]);
+  const [snips, acls, dicts] = await Promise.all([snippetsOf(n), aclsOf(n).catch((e) => e), dictsOf(n).catch((e) => e)]);
+  S.dicts = dicts instanceof Error ? [] : dicts;
+  S.dictError = dicts instanceof Error ? dicts.message : '';
+  const dictName = typeof sel === 'string' && sel.startsWith('dict:') ? sel.slice(5) : null;
+  S.dict = dictName && S.dicts.some((d) => d.name === dictName) ? dictName : null;
   S.snippets = snips;
   S.acls = acls instanceof Error ? [] : acls;
   S.aclError = acls instanceof Error ? acls.message : '';
   const aclName = typeof sel === 'string' && sel.startsWith('acl:') ? sel.slice(4) : null;
   S.acl = aclName && S.acls.some((a) => a.name === aclName) ? aclName : null;
-  S.sel = S.acl ? null : sel === NEW ? (editable() ? NEW : null) : sel && S.snippets.some((s) => s.name === sel) ? sel : null;
+  if (S.acl) S.dict = null;
+  S.sel = S.acl || S.dict ? null : sel === NEW ? (editable() ? NEW : null) : sel && S.snippets.some((s) => s.name === sel) ? sel : null;
   renderAll();
 }
 
 async function selectSnippet(name) {
-  if (name === S.sel && !S.acl) return;
+  if (name === S.sel && !S.acl && !S.dict) return;
   if (!(await confirmDiscard())) return;
   S.aclDraft = null;
+  S.dictDraft = null;
   S.sel = name;
   S.acl = null;
+  S.dict = null;
   S.tab = 'editor';
   renderSnippets();
   renderTab();
@@ -1035,7 +1246,23 @@ async function selectACL(name) {
   if (name === S.acl) return;
   if (!(await confirmDiscard())) return;
   S.aclDraft = null;
+  S.dictDraft = null;
   S.acl = name;
+  S.dict = null;
+  S.sel = null;
+  S.tab = 'editor';
+  renderSnippets();
+  renderTab();
+  setHash();
+}
+
+async function selectDict(name) {
+  if (name === S.dict) return;
+  if (!(await confirmDiscard())) return;
+  S.aclDraft = null;
+  S.dictDraft = null;
+  S.dict = name;
+  S.acl = null;
   S.sel = null;
   S.tab = 'editor';
   renderSnippets();
