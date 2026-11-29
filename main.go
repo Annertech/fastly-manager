@@ -1,4 +1,4 @@
-// Fastly Snippets desktop app (Wails). Build with `wails build`; see README.
+// Fastly Manager desktop app (Wails). Build with `wails build`; see README.
 package main
 
 import (
@@ -62,7 +62,7 @@ func main() {
 	app := NewApp(api)
 
 	err = wails.Run(&options.App{
-		Title:     "Fastly Snippets",
+		Title:     "Fastly Manager",
 		Width:     1440,
 		Height:    900,
 		MinWidth:  960,
@@ -76,7 +76,7 @@ func main() {
 		OnBeforeClose:    app.beforeClose,
 		Bind:             []interface{}{app},
 		Mac: &mac.Options{
-			About: &mac.AboutInfo{Title: "Fastly Snippets", Message: "View, edit and deploy Fastly VCL snippets."},
+			About: &mac.AboutInfo{Title: "Fastly Manager", Message: "Manage Fastly VCL snippets, ACLs and traffic."},
 		},
 	})
 	if err != nil {

@@ -417,7 +417,7 @@ func (p *API) upstreamURL(tok, method, fullURL, contentType string, body io.Read
 	}
 	req.Header.Set("Fastly-Key", tok)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "fastly-snippet-ui/2.0")
+	req.Header.Set("User-Agent", "fastman/2.0")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}

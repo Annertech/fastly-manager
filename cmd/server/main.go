@@ -101,7 +101,7 @@ func main() {
 		Handler:           backend.WebHandler(backend.NewAPI(store, opts), frontend.Assets, sec),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	log.Printf("fastly-snippet-ui listening on http://%s (data=%s, accounts=%d, read_only=%v, basic_auth=%v)",
+	log.Printf("fastman listening on http://%s (data=%s, accounts=%d, read_only=%v, basic_auth=%v)",
 		listen, dataDir, len(store.List()), opts.ReadOnly, sec.BasicUser != "")
 	log.Fatal(srv.ListenAndServe())
 }

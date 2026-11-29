@@ -4,12 +4,12 @@ Guidance for AI coding agents working in this repository. Read `README.md` for u
 
 ## Overview
 
-Fastly Snippets is a tool for managing **Fastly VCL snippets** across several Fastly API tokens ("accounts"). It covers versions (clone, validate, activate), regular and dynamic snippets, ACLs and their live entries, diffs, generated VCL, and a Traffic page (historical and real-time stats, activation markers, before/after comparison, rule-to-status-code map) for judging whether bot-blocking rules work. It ships in two forms that share one Go backend and one frontend:
+Fastly Manager (binary `fastman`, formerly Fastly Snippets) is a tool for managing **Fastly VCL snippets** across several Fastly API tokens ("accounts"). It covers versions (clone, validate, activate), regular and dynamic snippets, ACLs and their live entries, diffs, generated VCL, and a Traffic page (historical and real-time stats, activation markers, before/after comparison, rule-to-status-code map) for judging whether bot-blocking rules work. It ships in two forms that share one Go backend and one frontend:
 
 - **Desktop app** (Wails v2, `main.go` + `app.go`). Tokens are stored in the OS keychain (`github.com/zalando/go-keyring`), with a fallback to a 0600 `tokens.json` file when no keychain exists. The desktop app opens no network port: the UI calls `App.Call(...)` in-process, and that call goes through the same `http.Handler` the server uses.
 - **Web/server mode** (`cmd/server`, `Dockerfile`, `docker-compose.yml`). The same API and UI served over HTTP. Tokens are stored in `DATA_DIR/tokens.json` (0600).
 
-Go module name: `fastly-snippet-ui`. Go version comes from `go.mod` (currently 1.26).
+Go module name: `fastly-snippet-ui`. The data dir and the keychain service also keep that name on purpose, so existing accounts and tokens survive the rename; do not change them without a migration. Go version comes from `go.mod` (currently 1.26).
 
 ## Layout
 

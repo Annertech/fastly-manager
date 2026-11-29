@@ -1,13 +1,13 @@
 {
   "$schema": "https://wails.io/schemas/config.v2.json",
-  "name": "Fastly Snippets",
-  "outputfilename": "fastly-snippets",
+  "name": "Fastly Manager",
+  "outputfilename": "fastman",
   "author": {
     "name": "Bill Seremetis"
   },
   "info": {
     "productVersion": "0.0.1",
-    "comments": "View, edit and deploy Fastly VCL snippets",
+    "comments": "Manage Fastly VCL snippets, ACLs and traffic",
     "copyright": "Copyright © 2026 Bill Seremetis and Annertech"
   }
 }

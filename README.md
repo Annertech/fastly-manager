@@ -1,4 +1,4 @@
-# Fastly Snippets
+# Fastly Manager (`fastman`)
 
 ## Why this exists
 
@@ -13,8 +13,8 @@ the API. This app gives you that missing UI on top of your tokens.
 
 ## What it does
 
-A desktop app (macOS, Windows, Linux) for managing **Fastly VCL snippets**
-across several Fastly API tokens.
+A desktop app (macOS, Windows, Linux) for managing **Fastly VCL snippets**,
+ACLs and traffic across several Fastly API tokens.
 
 - **Accounts**: named tokens ("Client1", "Client2 Stage", …), managed in the app.
   - Tokens live in the **OS keychain**: macOS Keychain, Windows Credential Manager, or Linux Secret Service.
@@ -44,7 +44,7 @@ across several Fastly API tokens.
 
 ### Windows / Linux
 
-Run `fastly-snippets.exe` (Windows) or `fastly-snippets` (Linux).
+Run `fastman.exe` (Windows) or `fastman` (Linux).
 
 - Windows needs the WebView2 runtime, which is preinstalled on Windows 10 and 11.
 - Linux needs `libwebkit2gtk-4.1-0` and `libgtk-3-0`.
@@ -55,7 +55,7 @@ A Mac build has to be compiled on a Mac, or by the included GitHub Actions
 workflow. Either:
 
 - **GitHub:** the **build** workflow runs on every push and pull request (or Actions → build → Run workflow).
-  Download `fastly-snippets-macos-universal.zip` from the run's artifacts. It also builds Windows and Linux (amd64).
+  Download `fastman-macos-universal.zip` from the run's artifacts. It also builds Windows and Linux (amd64).
   Pushing a version tag like `0.0.1` (no `v` prefix) publishes a GitHub Release with all the zips and a `SHA256SUMS.txt`.
 - **Locally:** you need Xcode Command Line Tools (`xcode-select --install`) and Go ≥ 1.26.
 
@@ -70,7 +70,7 @@ The app is not code-signed. The first time you open it, macOS blocks it:
 right-click the app → **Open**, or run:
 
 ```bash
-xattr -dr com.apple.quarantine /path/to/fastly-snippets.app
+xattr -dr com.apple.quarantine /path/to/fastman.app
 ```
 
 ## First start
@@ -95,6 +95,9 @@ data folder. Tokens are stored only in the OS keychain. The data folder is:
 | macOS | `~/Library/Application Support/fastly-snippet-ui/` |
 | Windows | `%AppData%\fastly-snippet-ui\` |
 | Linux | `~/.config/fastly-snippet-ui/` |
+
+The folder (and the keychain entry name) keeps the app's original name
+`fastly-snippet-ui`, so accounts and tokens carry over from earlier versions.
 
 On Linux without a Secret Service (no GNOME Keyring or KWallet), the app falls
 back to a `tokens.json` readable only by your user, and says so in the

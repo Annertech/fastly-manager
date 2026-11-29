@@ -52,7 +52,7 @@ async function api(method, path, body) {
     const r = await desktop().Call(method, '/api' + path, payload);
     status = r.status; text = r.body;
   } else {
-    const opts = { method, headers: { 'X-Requested-By': 'fastly-snippet-ui' } };
+    const opts = { method, headers: { 'X-Requested-By': 'fastman' } };
     if (payload) { opts.headers['Content-Type'] = 'application/json'; opts.body = payload; }
     const res = await fetch('/api' + path, opts);
     status = res.status; text = await res.text();
@@ -175,7 +175,7 @@ function setHash() {
   if (S.aid) store.set('account', S.aid);
   if (S.aid && S.sid) store.set('service:' + S.aid, S.sid);
   const a = acct();
-  const title = ['Fastly Snippets', a && a.name, S.sid && svcName()].filter(Boolean).join(' — ');
+  const title = ['Fastly Manager', a && a.name, S.sid && svcName()].filter(Boolean).join(' — ');
   document.title = title;
   try { window.runtime && window.runtime.WindowSetTitle && window.runtime.WindowSetTitle(title); } catch { /* ignore */ }
   document.body.dataset.color = (a && a.color) || '';

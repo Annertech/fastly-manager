@@ -1,5 +1,5 @@
 // Package fakefastly is an in-memory imitation of the subset of the Fastly API
-// that fastly-snippet-ui uses. It exists for tests and for trying the UI
+// that Fastly Manager (fastman) uses. It exists for tests and for trying the UI
 // without touching a real service. It is not a faithful Fastly emulator.
 package fakefastly
 

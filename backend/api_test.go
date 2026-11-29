@@ -42,7 +42,7 @@ func setup(t *testing.T, opts Options) *env {
 		t.Fatal(err)
 	}
 	opts.APIURL = up.URL
-	assets := fstest.MapFS{"index.html": {Data: []byte("<title>Fastly Snippets</title>")}}
+	assets := fstest.MapFS{"index.html": {Data: []byte("<title>Fastly Manager</title>")}}
 	s := httptest.NewServer(WebHandler(NewAPI(store, opts), assets, WebSecurity{AllowedHosts: []string{"127.0.0.1"}}))
 	t.Cleanup(s.Close)
 	return &env{t, s, store, dir}

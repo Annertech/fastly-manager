@@ -3,6 +3,7 @@ build/bin/
 build/windows/
 build/darwin/
 /fastly-snippet-ui
+/fastman
 accounts.json
 tokens.json
 audit.log

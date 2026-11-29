@@ -70,7 +70,7 @@ func basicAuth(sec WebSecurity, next http.Handler) http.Handler {
 		uOK := subtle.ConstantTimeCompare([]byte(u), []byte(sec.BasicUser)) == 1
 		pOK := subtle.ConstantTimeCompare([]byte(p), []byte(sec.BasicPass)) == 1
 		if !ok || !uOK || !pOK {
-			w.Header().Set("WWW-Authenticate", `Basic realm="fastly-snippet-ui"`)
+			w.Header().Set("WWW-Authenticate", `Basic realm="fastman"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

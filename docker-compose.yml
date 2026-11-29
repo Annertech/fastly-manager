@@ -1,5 +1,5 @@
 services:
-  fastly-snippet-ui:
+  fastman:
     build: .
     env_file:
       - path: .env
