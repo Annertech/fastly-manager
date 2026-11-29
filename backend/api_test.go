@@ -1,15 +1,20 @@
 package backend
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"fastly-snippet-ui/fakefastly"
 )
@@ -326,4 +331,226 @@ func TestBasicAuth(t *testing.T) {
 	resp, _ = http.DefaultClient.Do(req)
 	resp.Body.Close()
 	must(t, 200, resp.StatusCode, "")
+}
+
+func TestStats(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	now := time.Now().Unix()
+	q := func(acct, service string, from, to int64, by string) string {
+		return fmt.Sprintf("/api/accounts/%s/services/%s/stats?from=%d&to=%d&by=%s", acct, service, from, to, by)
+	}
+
+	code, body := e.call("GET", q(a, sid, now-48*3600, now, "hour"), "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"status_403"`) || strings.Contains(body, "tls_v13") || strings.Contains(body, "service_id") {
+		t.Fatalf("stats rows not projected: %.300s", body)
+	}
+	var res struct {
+		By   string
+		Data []map[string]float64
+	}
+	if err := json.Unmarshal([]byte(body), &res); err != nil || res.By != "hour" || len(res.Data) < 40 {
+		t.Fatalf("stats: %v %.300s", err, body)
+	}
+	// The demo activated its bot-blocking version 5 hours ago, so the share
+	// of 403s jumps after that.
+	share := func(lo, hi int64) float64 {
+		var blocked, req float64
+		for _, r := range res.Data {
+			if st := int64(r["start_time"]); st >= lo && st+3600 <= hi {
+				blocked += r["status_403"]
+				req += r["requests"]
+			}
+		}
+		return blocked / req
+	}
+	before, after := share(now-40*3600, now-6*3600), share(now-4*3600, now)
+	if after < 3*before {
+		t.Fatalf("403 share before %.3f, after %.3f: expected a step at the activation", before, after)
+	}
+
+	for _, bad := range []string{
+		q(a, sid, now-3600, now, "week"),
+		q(a, sid, now, now-3600, "minute"),
+		q(a, sid, now-49*3600, now, "minute"),
+		"/api/accounts/" + a + "/services/" + sid + "/stats?from=x&to=1&by=hour",
+		"/api/accounts/" + a + "/services/" + sid + "/stats",
+	} {
+		code, body = e.call("GET", bad, "")
+		must(t, 400, code, bad+" "+body)
+	}
+	code, body = e.call("POST", q(a, sid, now-3600, now, "minute"), "")
+	must(t, 405, code, body)
+
+	// Read-only accounts may read stats; restricted accounts only their services.
+	ro := e.addAccount(`{"name":"RO","token":"tok","read_only":true}`)
+	code, body = e.call("GET", q(ro, sid, now-3600, now, "minute"), "")
+	must(t, 200, code, body)
+	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sid + `"]}`)
+	code, body = e.call("GET", q(restricted, sidOther, now-3600, now, "minute"), "")
+	must(t, 403, code, body)
+	// A token Fastly limits to another service: Fastly's 403 comes through.
+	stage := e.addAccount(`{"name":"S","token":"tok-stage"}`)
+	code, body = e.call("GET", q(stage, sid, now-3600, now, "minute"), "")
+	must(t, 403, code, body)
+}
+
+func TestRealtime(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	base := "/api/accounts/" + a + "/services/" + sid + "/realtime/"
+
+	code, body := e.call("GET", base+"h", "")
+	must(t, 200, code, body)
+	if strings.Contains(body, "datacenter") || strings.Contains(body, "tls_v13") || !strings.Contains(body, `"requests"`) {
+		t.Fatalf("realtime not projected: %.300s", body)
+	}
+	var rt struct {
+		Data      []struct{ Recorded int64 }
+		Timestamp int64
+	}
+	if err := json.Unmarshal([]byte(body), &rt); err != nil || len(rt.Data) == 0 || rt.Timestamp == 0 {
+		t.Fatalf("realtime: %v %.300s", err, body)
+	}
+	code, body = e.call("GET", base+strconv.FormatInt(rt.Timestamp, 10), "")
+	must(t, 200, code, body)
+	code, body = e.call("GET", base+"abc", "")
+	must(t, 404, code, body)
+
+	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sid + `"]}`)
+	code, body = e.call("GET", "/api/accounts/"+restricted+"/services/"+sidOther+"/realtime/h", "")
+	must(t, 403, code, body)
+}
+
+func TestActivations(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	code, body := e.call("GET", "/api/accounts/"+a+"/services/"+sid+"/activations", "")
+	must(t, 200, code, body)
+	var res struct {
+		Activations []struct {
+			Version int
+			At      string
+		}
+		Unavailable string
+	}
+	_ = json.Unmarshal([]byte(body), &res)
+	if res.Unavailable != "" || len(res.Activations) != 2 || res.Activations[0].Version != 2 || res.Activations[1].Version != 1 {
+		t.Fatalf("activations: %s", body)
+	}
+	at, err := time.Parse(time.RFC3339, res.Activations[0].At)
+	if err != nil || time.Since(at) < 4*time.Hour || time.Since(at) > 6*time.Hour {
+		t.Fatalf("v2 activation time: %s", body)
+	}
+
+	// A token that cannot read the event log still gets a 200, marked unavailable.
+	stage := e.addAccount(`{"name":"S","token":"tok-stage"}`)
+	code, body = e.call("GET", "/api/accounts/"+stage+"/services/"+sidStage+"/activations", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"unavailable"`) {
+		t.Fatalf("expected unavailable: %s", body)
+	}
+}
+
+func TestACL(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	base := "/api/accounts/" + a + "/services/" + sid
+
+	code, body := e.call("GET", base+"/versions/2/acls", "")
+	must(t, 200, code, body)
+	var acls []struct{ ID, Name string }
+	_ = json.Unmarshal([]byte(body), &acls)
+	if len(acls) != 1 || acls[0].Name != "bad_bot_ips" {
+		t.Fatalf("acls: %s", body)
+	}
+	entries := base + "/acls/" + acls[0].ID + "/entries"
+	list := func(acct string) []struct{ ID, IP string } {
+		t.Helper()
+		code, body := e.call("GET", strings.Replace(entries, a, acct, 1), "")
+		must(t, 200, code, body)
+		var out []struct{ ID, IP string }
+		_ = json.Unmarshal([]byte(body), &out)
+		return out
+	}
+	if n := len(list(a)); n != 3 {
+		t.Fatalf("want 3 seeded entries, got %d", n)
+	}
+
+	var audit bytes.Buffer
+	log.SetOutput(&audit)
+	defer log.SetOutput(os.Stderr)
+	code, body = e.call("PATCH", entries, `{"add":[{"value":"192.0.2.55","comment":"scraper"},{"value":" 198.51.100.77/24 "},{"value":"2001:db8:1::/64","negated":true}]}`)
+	must(t, 200, code, body)
+	got := list(a)
+	if len(got) != 6 {
+		t.Fatalf("after add: %v", got)
+	}
+	found := false
+	for _, x := range got {
+		found = found || x.IP == "198.51.100.0" // a CIDR is reduced to its network address
+	}
+	if !found {
+		t.Fatalf("CIDR not normalised: %v", got)
+	}
+	code, body = e.call("PATCH", entries, `{"remove":["`+got[0].ID+`"]}`)
+	must(t, 200, code, body)
+	if n := len(list(a)); n != 5 {
+		t.Fatalf("after remove: %d entries", n)
+	}
+	if !strings.Contains(audit.String(), "AUDIT [A] update ACL entries (live)") || !strings.Contains(audit.String(), "+3 -0") ||
+		strings.Contains(audit.String(), `"tok"`) || strings.Contains(audit.String(), " tok ") {
+		t.Fatalf("audit log: %s", audit.String())
+	}
+
+	many := make([]string, 1001)
+	for i := range many {
+		many[i] = `"abc` + strconv.Itoa(i) + `"`
+	}
+	for _, bad := range []string{
+		`{"add":[{"value":"not-an-ip"}]}`,
+		`{"add":[{"value":"10.0.0.0/33"}]}`,
+		`{"add":[{"value":"1.2.3.4"}],"extra":1}`,
+		`{"add":[{"value":"1.2.3.4","comment":"a\nb"}]}`,
+		`{"remove":["../x"]}`,
+		`{"remove":[` + strings.Join(many, ",") + `]}`,
+		`{}`,
+	} {
+		code, body = e.call("PATCH", entries, bad)
+		must(t, 400, code, bad+" "+body)
+	}
+	code, body = e.call("PUT", entries, `{}`)
+	must(t, 405, code, body)
+
+	// Versioned ACL containers: only in drafts.
+	code, body = e.call("POST", base+"/versions/3/acls", `{"name":"new_list"}`)
+	must(t, 200, code, body)
+	code, body = e.call("POST", base+"/versions/2/acls", `{"name":"other"}`)
+	must(t, 400, code, body)
+	code, body = e.call("DELETE", base+"/versions/3/acls/new_list", "")
+	must(t, 200, code, body)
+	code, body = e.call("GET", base+"/versions/2/vcl", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "acl bad_bot_ips") {
+		t.Fatalf("generated VCL lacks the ACL: %.300s", body)
+	}
+
+	// Read-only accounts can look but not change; restrictions apply.
+	ro := e.addAccount(`{"name":"RO","token":"tok","read_only":true}`)
+	if n := len(list(ro)); n != 5 {
+		t.Fatalf("read-only list: %d", n)
+	}
+	code, body = e.call("PATCH", strings.Replace(entries, a, ro, 1), `{"add":[{"value":"192.0.2.9"}]}`)
+	must(t, 403, code, body)
+	code, body = e.call("POST", "/api/accounts/"+ro+"/services/"+sid+"/versions/3/acls", `{"name":"x"}`)
+	must(t, 403, code, body)
+	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sidOther + `"]}`)
+	code, body = e.call("PATCH", strings.Replace(entries, a, restricted, 1), `{"add":[{"value":"192.0.2.9"}]}`)
+	must(t, 403, code, body)
+
+	g := setup(t, Options{CanManage: true, ReadOnly: true})
+	ga := g.addAccount(`{"name":"A","token":"tok"}`)
+	code, body = g.call("PATCH", "/api/accounts/"+ga+"/services/"+sid+"/acls/"+acls[0].ID+"/entries", `{"add":[{"value":"192.0.2.9"}]}`)
+	must(t, 403, code, body)
 }

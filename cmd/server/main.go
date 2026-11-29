@@ -87,6 +87,7 @@ func main() {
 	}
 	opts := backend.Options{
 		APIURL:    os.Getenv("FASTLY_API_URL"),
+		RTURL:     os.Getenv("FASTLY_RT_URL"),
 		ReadOnly:  truthy(os.Getenv("READ_ONLY")),
 		CanManage: !truthy(os.Getenv("DISABLE_ACCOUNT_MANAGEMENT")),
 	}

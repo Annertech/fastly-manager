@@ -6,11 +6,17 @@
 <title>Fastly Snippets</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="app.css">
+<script src="templates.js" defer></script>
+<script src="dashboard.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
 <header class="topbar">
   <div class="brand">Fastly Snippets</div>
+  <span id="view-switch" class="seg" role="group" aria-label="View">
+    <button type="button" data-view="snippets" class="on" aria-pressed="true">Snippets</button>
+    <button type="button" data-view="traffic" aria-pressed="false">Traffic</button>
+  </span>
   <label class="svc"><span>Account</span> <select id="account" aria-label="Account"></select></label>
   <label class="svc"><span>Service</span> <select id="service" aria-label="Service"></select></label>
   <form id="manual-service" class="manual" hidden>
@@ -38,7 +44,7 @@
   </section>
   <section class="pane main">
     <nav class="tabs" role="tablist">
-      <button role="tab" data-tab="editor" class="active">Snippet</button>
+      <button role="tab" data-tab="editor" class="active">Editor</button>
       <button role="tab" data-tab="changes">Changes</button>
       <button role="tab" data-tab="vcl">Generated VCL</button>
     </nav>
@@ -47,6 +53,7 @@
     <div id="tab-vcl" class="tab" hidden></div>
   </section>
 </main>
+<main id="dashboard" class="dash" hidden aria-label="Traffic"></main>
 <dialog id="modal"></dialog>
 <dialog id="ask" class="ask"></dialog>
 <div id="toasts" aria-live="polite"></div>

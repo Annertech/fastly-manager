@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository. Read `README.md` for u
 
 ## Overview
 
-Fastly Snippets is a tool for managing **Fastly VCL snippets** across several Fastly API tokens ("accounts"). It covers versions (clone, validate, activate), regular and dynamic snippets, diffs, and generated VCL. It ships in two forms that share one Go backend and one frontend:
+Fastly Snippets is a tool for managing **Fastly VCL snippets** across several Fastly API tokens ("accounts"). It covers versions (clone, validate, activate), regular and dynamic snippets, ACLs and their live entries, diffs, generated VCL, and a Traffic page (historical and real-time stats, activation markers, before/after comparison, rule-to-status-code map) for judging whether bot-blocking rules work. It ships in two forms that share one Go backend and one frontend:
 
 - **Desktop app** (Wails v2, `main.go` + `app.go`). Tokens are stored in the OS keychain (`github.com/zalando/go-keyring`), with a fallback to a 0600 `tokens.json` file when no keychain exists. The desktop app opens no network port: the UI calls `App.Call(...)` in-process, and that call goes through the same `http.Handler` the server uses.
 - **Web/server mode** (`cmd/server`, `Dockerfile`, `docker-compose.yml`). The same API and UI served over HTTP. Tokens are stored in `DATA_DIR/tokens.json` (0600).
@@ -17,13 +17,15 @@ Go module name: `fastly-snippet-ui`. Go version comes from `go.mod` (currently 1
 |---|---|
 | `main.go` | Desktop entry: data dir, audit log, vault choice, `wails.Run`. |
 | `app.go` | `App` methods bound into the UI as `window.go.main.App.*`: `Call`, `SaveTextFile`, `SetDirty`, plus window lifecycle hooks. |
-| `backend/proxy.go` | The `/api/...` HTTP API: account management, token check, and the allowlisted Fastly proxy routes. |
+| `backend/proxy.go` | The `/api/...` HTTP API: account management, token check, the allowlisted Fastly proxy routes (`routes`), and the dispatch of handler routes (`svcRoutes`). |
+| `backend/stats.go` | Handler routes for the Traffic page: historical stats, real-time stats (`rt.fastly.com`), activations from the event log. Responses are projected to fixed field lists. |
+| `backend/acl.go` | Handler routes for ACL entries: paged list, validated batch add/remove (audited). |
 | `backend/accounts.go` | `Account`, `Store` (`accounts.json`), `TokenVault` with `KeyringVault` and `FileVault`. |
 | `backend/web.go` | Web-mode middleware: security headers/CSP, `Host` allowlist, optional basic auth. |
 | `backend/api_test.go` | Integration tests that run the API against `fakefastly`. |
-| `frontend/` | Plain `index.html`, `app.js`, `app.css`, `favicon.svg`, embedded by `frontend/embed.go`. No build step. |
+| `frontend/` | Plain `index.html`, `app.js`, `app.css`, `favicon.svg`, `dashboard.js` (Traffic page, SVG charts), `templates.js` (snippet templates), embedded by `frontend/embed.go`. No build step. `templates.js` and `dashboard.js` load before `app.js` and only define things; `app.js` calls them. |
 | `cmd/server/` | Web/Docker entry, configured by env vars (see README). |
-| `fakefastly/` | In-memory imitation of the subset of the Fastly API this app uses. For tests and demos, not a faithful emulator. |
+| `fakefastly/` | In-memory imitation of the subset of the Fastly API this app uses. For tests and demos, not a faithful emulator. `traffic.go` makes up deterministic stats, real-time data and activation events (403s rise while the active version has `error 403`); `acl.go` has ACLs and entries. `Demo` backdates activations (v2 five hours ago). |
 | `cmd/fakefastly/` | Runs the fake on `127.0.0.1:8099`. |
 | `docs/` | README screenshots (redact account names, service IDs, token hints and client-specific VCL before adding). |
 | `build/appicon.png` | Wails app icon. `build/bin/` and generated platform dirs are gitignored. |
@@ -44,7 +46,7 @@ wails dev -tags webkit2_41                                  # Linux dev mode
 
 `cmd/fakefastly` flags: `-listen`, `-token` (base token name), `-deny-list` (reject `GET /service`, like a service-scoped token).
 
-Desktop dev env vars: `FASTLY_API_URL` (default `https://api.fastly.com`), `FSUI_DATA_DIR` (override the data dir), `FSUI_VAULT=file` (file vault instead of the keychain). Server-mode env vars are in `README.md` and `.env.example`.
+Desktop dev env vars: `FASTLY_API_URL` (default `https://api.fastly.com`), `FASTLY_RT_URL` (default `https://rt.fastly.com`, or `FASTLY_API_URL` when that is set, so the fake serves both), `FSUI_DATA_DIR` (override the data dir), `FSUI_VAULT=file` (file vault instead of the keychain). Server-mode env vars are in `README.md` and `.env.example`.
 
 ## Invariants
 
@@ -52,15 +54,20 @@ These are enforced in the code. Keep them when you change it.
 
 - **Tokens never reach the UI.** The frontend refers to accounts by ID. The backend looks up the token and sends it upstream only as the `Fastly-Key` header. API responses expose at most `token_hint` (last 4 characters). `Account` has no token field. Tokens live only in a `TokenVault`, never in `accounts.json`.
 - **Never log tokens.** Audit lines log account name/ID, action, method, upstream path and status, and `token_changed=true/false`, never the value.
-- **Fixed allowlist of Fastly endpoints.** Only the `routes` table in `backend/proxy.go`, plus `GET /service` (service list) and `GET /tokens/self` (token check), reach Fastly. Do not add a generic pass-through. Request bodies are JSON from the UI, converted to form data, and only the keys in `allowedFormKeys` are accepted. Path segments are validated (no empty, `.`, `..` or `/`).
+- **Fixed allowlist of Fastly endpoints.** Only these reach Fastly:
+  - the `routes` table in `backend/proxy.go`
+  - the handler routes in `svcRoutes`: `GET /stats/service/{id}`, `GET rt.fastly.com/v1/channel/{id}/ts/{ts}`, `GET /events` filtered to the service and `version.activate` (JSON:API, version in `attributes.metadata.version_number`), and ACL entries list/batch
+  - `GET /service` (service list) and `GET /tokens/self` (token check)
+
+  Do not add a generic pass-through. Plain routes take JSON from the UI, convert it to form data, and accept only the keys in `allowedFormKeys`. Handler routes parse and rebuild every query parameter (stats `from`/`to`/`by` with span caps), validate bodies strictly (ACL values via `netip`, at most 1000 ops), and project responses to fixed field lists. Path segments are validated (no empty, `.`, `..` or `/`). Handler routes go through `serviceCtx`, which checks the account, the service restriction and (for writes) read-only.
 - **Audit log.** Every mutating route has a non-empty `audit` label and is logged as `AUDIT [...]`. Account create/update/delete are logged too. The desktop app tees `log` output to `audit.log` (0600) in the data dir. New write routes must carry an audit label.
 - **Read-only is enforced in the backend.** Non-GET Fastly calls are refused with 403 when the account is read-only or the global `READ_ONLY` option is set. Hiding a button in the UI is not enough.
 - **Service restrictions are enforced in the backend.** If an account lists service IDs, `serviceAllowed` rejects others.
 - **Account management can be disabled** (`Options.CanManage`, `DISABLE_ACCOUNT_MANAGEMENT=1`). Respect it in any new account endpoint (including `/api/token-check`, which is gated by it).
 - **CSRF header.** Every `/api/` request must carry `X-Requested-By` (`backend.CSRFHeader`). The desktop `App.Call` sets it, the web UI sends it with `fetch`.
 - **Web mode security.** `WebHandler` applies a strict CSP (`default-src 'self'`), `nosniff`, `no-referrer`, `no-store`, a `Host` allowlist (DNS rebinding), and optional basic auth with constant-time comparison. Server mode defaults to listening on `127.0.0.1` and refuses a non-loopback `LISTEN` without basic auth unless `INSECURE_NO_AUTH=1` (docker-compose sets it because it publishes on localhost only).
-- **Confirm before destructive or live actions.** The UI uses its in-page `ask()` / `modal()` dialogs (not `confirm()`/`prompt()`, which some webviews lack) before removing an account, deleting a snippet, pushing a dynamic snippet live, and activating a version. The activation dialog names the account and service, validates the version, and keeps Activate disabled while validation fails. Unsaved editor changes trigger a discard prompt, and the desktop window warns on close (`SetDirty` / `beforeClose`).
-- **Frontend stays plain.** No bundler, npm dependencies, frameworks or external CDN loads: the CSP would block them and the assets are embedded with `//go:embed`. A new frontend file must also be added to the `//go:embed` line in `frontend/embed.go`. Build DOM with the `h()` helper and `textContent`, never `innerHTML`, so snippet content stays inert.
+- **Confirm before destructive or live actions.** The UI uses its in-page `ask()` / `modal()` dialogs (not `confirm()`/`prompt()`, which some webviews lack) before removing an account, deleting a snippet or ACL, pushing a dynamic snippet live, adding or removing ACL entries, and activating a version. The activation dialog names the account and service, validates the version, and keeps Activate disabled while validation fails. Unsaved editor changes trigger a discard prompt, and the desktop window warns on close (`SetDirty` / `beforeClose`).
+- **Frontend stays plain.** No bundler, npm dependencies, frameworks or external CDN loads: the CSP would block them and the assets are embedded with `//go:embed`. A new frontend file must also be added to the `//go:embed` line in `frontend/embed.go`. Build DOM with the `h()` helper (`svgEl()` for SVG) and `textContent`, never `innerHTML`, so snippet content stays inert. Charts are hand-built SVG; series colours are the `--series-*` tokens in `app.css`, in fixed order.
 - **Desktop and web share one code path.** `app.js` uses `window.go.main.App.Call` when it exists, otherwise `fetch('/api' + path)`. Put new behaviour in the backend API so both modes get it, not in `app.go`.
 
 ## Testing conventions
@@ -74,5 +81,7 @@ These are enforced in the code. Keep them when you change it.
 - `wails build` needs `-skipbindings`: the project uses no generated `wailsjs/go` bindings and has no frontend install/build step.
 - Desktop data dir: `os.UserConfigDir()/fastly-snippet-ui` (see README for each OS). Server mode uses `DATA_DIR`, which is `/data` in Docker.
 - `app.go` `domReady` lifts the GTK max window size on Linux. Wails 2.17 otherwise caps maximize to the monitor the window opened on.
-- Dynamic snippet content is not versioned. Saving it changes live traffic immediately.
+- Dynamic snippet content is not versioned. Saving it changes live traffic immediately. ACL entries are the same: the ACL container is versioned, its entries are shared by every version that has it.
+- Fastly stats count responses per status code, never per VCL rule. Per-minute stats are kept for about a day; the newest buckets keep growing for a few minutes, so the dashboard drops the bucket still in progress. Ratios (hit ratio, shares) are recomputed from summed counters, never averaged.
+- Fastly's event log may be unreadable for some tokens. `/activations` then answers 200 with `unavailable`, and the UI falls back to the active version's `updated_at` (marked `≈`).
 - Never commit `.env`, tokens, `accounts.json`, `tokens.json` or `audit.log`.

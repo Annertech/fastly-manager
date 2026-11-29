@@ -8,6 +8,7 @@ package backend
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -26,6 +27,7 @@ const CSRFHeader = "X-Requested-By"
 
 type Options struct {
 	APIURL    string // default https://api.fastly.com
+	RTURL     string // real-time stats; default https://rt.fastly.com, or APIURL when that is customised (the fake serves both)
 	ReadOnly  bool   // global: block every write
 	CanManage bool   // allow creating/editing/deleting accounts from the UI
 }
@@ -36,11 +38,20 @@ type API struct {
 	client *http.Client
 }
 
+const defaultAPIURL = "https://api.fastly.com"
+
 func NewAPI(store *Store, opts Options) *API {
-	if opts.APIURL == "" {
-		opts.APIURL = "https://api.fastly.com"
-	}
 	opts.APIURL = strings.TrimRight(opts.APIURL, "/")
+	if opts.APIURL == "" {
+		opts.APIURL = defaultAPIURL
+	}
+	if opts.RTURL == "" {
+		opts.RTURL = "https://rt.fastly.com"
+		if opts.APIURL != defaultAPIURL {
+			opts.RTURL = opts.APIURL
+		}
+	}
+	opts.RTURL = strings.TrimRight(opts.RTURL, "/")
 	return &API{store: store, opts: opts, client: &http.Client{Timeout: 60 * time.Second}}
 }
 
@@ -81,6 +92,39 @@ var routes = []route{
 	rt("DELETE", reSID+`/versions/`+reVer+`/snippets/`+reName, "DELETE", "/service/%s/version/%s/snippet/%s", false, "delete snippet"),
 	rt("GET", reSID+`/dynamic-snippets/`+reSID, "GET", "/service/%s/snippet/%s", false, ""),
 	rt("PUT", reSID+`/dynamic-snippets/`+reSID, "PUT", "/service/%s/snippet/%s", true, "update DYNAMIC snippet (live)"),
+	rt("GET", reSID+`/versions/`+reVer+`/acls`, "GET", "/service/%s/version/%s/acl", false, ""),
+	rt("POST", reSID+`/versions/`+reVer+`/acls`, "POST", "/service/%s/version/%s/acl", true, "create ACL"),
+	rt("DELETE", reSID+`/versions/`+reVer+`/acls/`+reName, "DELETE", "/service/%s/version/%s/acl/%s", false, "delete ACL"),
+}
+
+// svcRoute is an API endpoint with its own handler (stats, ACL entries, ...)
+// instead of a plain forward. Its path starts with an account and a service.
+type svcRoute struct {
+	re     *regexp.Regexp
+	method string
+	h      func(p *API, w http.ResponseWriter, r *http.Request, c svcCtx, m []string)
+}
+
+func svcRe(tail string) *regexp.Regexp {
+	return regexp.MustCompile("^/api/accounts/" + reAcct + "/services/" + reSID + tail + "$")
+}
+
+var (
+	reACLEntries = svcRe(`/acls/([A-Za-z0-9]{1,64})/entries`)
+	svcRoutes    = []svcRoute{
+		{svcRe(`/stats`), "GET", (*API).serviceStats},
+		{svcRe(`/realtime/(h|[0-9]{1,12})`), "GET", (*API).serviceRealtime},
+		{svcRe(`/activations`), "GET", (*API).serviceActivations},
+		{reACLEntries, "GET", (*API).listACLEntries},
+		{reACLEntries, "PATCH", (*API).updateACLEntries},
+	}
+)
+
+// svcCtx is an account and one of its services, already checked.
+type svcCtx struct {
+	acct Account
+	tok  string
+	sid  string
 }
 
 var (
@@ -184,6 +228,20 @@ func (p *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pathMatched := false
+	for _, sr := range svcRoutes {
+		m := sr.re.FindStringSubmatch(path)
+		if m == nil {
+			continue
+		}
+		pathMatched = true
+		if sr.method != r.Method {
+			continue
+		}
+		if c, ok := p.serviceCtx(w, m[1], m[2], r.Method != http.MethodGet); ok {
+			sr.h(p, w, r, c, m)
+		}
+		return
+	}
 	for _, rt := range routes {
 		m := rt.re.FindStringSubmatch(path)
 		if m == nil {
@@ -197,7 +255,7 @@ func (p *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		if r.Method != http.MethodGet && (p.opts.ReadOnly || acct.ReadOnly) {
+		if r.Method != http.MethodGet && p.readOnly(acct) {
 			writeErr(w, http.StatusForbidden, "account \""+acct.Name+"\" is read-only")
 			return
 		}
@@ -222,6 +280,30 @@ func (p *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeErr(w, http.StatusNotFound, "unknown API endpoint")
+}
+
+func (p *API) readOnly(a Account) bool { return p.opts.ReadOnly || a.ReadOnly }
+
+// serviceCtx resolves an account and checks that it may use service sid,
+// and, for writes, that it is not read-only.
+func (p *API) serviceCtx(w http.ResponseWriter, acctID, sid string, write bool) (svcCtx, bool) {
+	acct, tok, ok := p.resolve(w, acctID)
+	if !ok {
+		return svcCtx{}, false
+	}
+	if write && p.readOnly(acct) {
+		writeErr(w, http.StatusForbidden, "account \""+acct.Name+"\" is read-only")
+		return svcCtx{}, false
+	}
+	if !reSIDFull.MatchString(sid) {
+		writeErr(w, http.StatusBadRequest, "invalid service ID")
+		return svcCtx{}, false
+	}
+	if !serviceAllowed(acct, sid) {
+		writeErr(w, http.StatusForbidden, "service "+sid+" is not enabled for account \""+acct.Name+"\"")
+		return svcCtx{}, false
+	}
+	return svcCtx{acct, tok, sid}, true
 }
 
 func (p *API) resolve(w http.ResponseWriter, id string) (Account, string, bool) {
@@ -324,7 +406,12 @@ func formFromJSON(r *http.Request) (string, error) {
 }
 
 func (p *API) upstream(tok, method, path, contentType string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequest(method, p.opts.APIURL+path, body)
+	return p.upstreamURL(tok, method, p.opts.APIURL+path, contentType, body)
+}
+
+// upstreamURL calls a Fastly host. The token travels only as Fastly-Key.
+func (p *API) upstreamURL(tok, method, fullURL, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, fullURL, body)
 	if err != nil {
 		return nil, err
 	}
@@ -371,17 +458,44 @@ type serviceSummary struct {
 	Error         string `json:"error,omitempty"`
 }
 
+// upstreamError is a non-200 answer from Fastly. Handlers pass its status on.
+type upstreamError struct {
+	code int
+	msg  string
+}
+
+func (e *upstreamError) Error() string { return fmt.Sprintf("Fastly returned %d: %s", e.code, e.msg) }
+
 func (p *API) getJSON(tok, path string, out any) error {
-	resp, err := p.upstream(tok, "GET", path, "", nil)
+	return p.getJSONAt(p.opts.APIURL, tok, path, out)
+}
+
+func (p *API) getJSONAt(base, tok, path string, out any) error {
+	resp, err := p.upstreamURL(tok, "GET", base+path, "", nil)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Fastly returned %d: %s", resp.StatusCode, fastlyMsg(b))
+		return &upstreamError{resp.StatusCode, fastlyMsg(b)}
 	}
 	return json.Unmarshal(b, out)
+}
+
+// writeUpstreamErr reports a failed Fastly call: Fastly's own status when it
+// answered, 502 when it could not be reached or sent something unreadable.
+func writeUpstreamErr(w http.ResponseWriter, err error) {
+	var ue *upstreamError
+	if errors.As(err, &ue) {
+		code := ue.code
+		if code < 400 || code > 599 {
+			code = http.StatusBadGateway
+		}
+		writeErr(w, code, ue.Error())
+		return
+	}
+	writeErr(w, http.StatusBadGateway, "Fastly API: "+err.Error())
 }
 
 func fastlyMsg(b []byte) string {

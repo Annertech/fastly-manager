@@ -30,7 +30,9 @@ const desktop = () => window.go && window.go.main && window.go.main.App;
 const S = {
   accounts: [], vault: '', vaultWarning: '', canManage: true,
   aid: null, services: [], sid: null, versions: [], v: null, snippets: [], sel: null,
-  readOnly: false, dirty: false, tab: 'editor',
+  readOnly: false, dirty: false, tab: 'editor', view: 'snippets',
+  acls: [], acl: null, // ACLs of the selected version; acl = selected ACL name
+  aclCache: {},     // version number -> ACL list (locked versions only)
   cache: {},        // version number -> snippet list (locked versions only)
   dyn: {},          // dynamic snippet id -> live content
   changesBase: null, changesMode: 'snippets',
@@ -127,7 +129,8 @@ function setDirty(v) {
 }
 async function confirmDiscard() {
   if (!S.dirty) return true;
-  if (!(await ask('You have unsaved changes to this snippet. Discard them?', { title: 'Unsaved changes', ok: 'Discard', danger: true }))) return false;
+  if (!(await ask('You have unsaved changes in the editor. Discard them?', { title: 'Unsaved changes', ok: 'Discard', danger: true }))) return false;
+  S.aclDraft = null;
   setDirty(false);
   return true;
 }
@@ -164,8 +167,10 @@ function fmtDate(s) {
   const d = new Date(s);
   return isNaN(d) ? s : d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
+// The selection as one value: a snippet name, or "acl:<name>" for an ACL.
+const selToken = () => (S.acl ? 'acl:' + S.acl : S.sel);
 function setHash() {
-  const parts = [S.aid, S.sid, S.v, S.sel && S.sel !== NEW ? S.sel : null].filter((x) => x != null);
+  const parts = [S.aid, S.sid, S.v, S.sel === NEW ? null : selToken()].filter((x) => x != null);
   history.replaceState(null, '', '#/' + parts.map((p) => encodeURIComponent(p)).join('/'));
   if (S.aid) store.set('account', S.aid);
   if (S.aid && S.sid) store.set('service:' + S.aid, S.sid);
@@ -178,6 +183,13 @@ function setHash() {
 function readHash() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch { return ''; } });
   return { aid: parts[0] || null, sid: parts[1] || null, v: parts[2] ? Number(parts[2]) : null, sel: parts[3] || null };
+}
+async function aclsOf(n) {
+  const v = S.versions.find((x) => x.number === n);
+  if (v && v.locked && S.aclCache[n]) return S.aclCache[n];
+  const list = await api('GET', ver(n) + '/acls');
+  if (v && v.locked) S.aclCache[n] = list;
+  return list;
 }
 async function snippetsOf(n) {
   const v = S.versions.find((x) => x.number === n);
@@ -409,7 +421,7 @@ function renderSnippets() {
   $('#new-snippet').title = editable() ? 'Add a snippet to this draft version' : 'This version is locked: clone it first';
   const ul = clear($('#snippets'));
   if (!S.v) return;
-  if (!S.snippets.length) { ul.append(h('li', { class: 'empty' }, 'No VCL snippets in this version.')); return; }
+  if (!S.snippets.length) ul.append(h('li', { class: 'empty' }, 'No VCL snippets in this version.'));
   let lastType = null;
   for (const s of sortSnippets(S.snippets)) {
     if (s.type !== lastType) { ul.append(h('li', { class: 'group' }, s.type === 'none' ? 'none (manual include)' : 'vcl_' + s.type)); lastType = s.type; }
@@ -422,6 +434,24 @@ function renderSnippets() {
       h('span', { class: 'grow', title: s.name }, s.name),
       isDyn(s) && h('span', { class: 'badge warn', title: 'Dynamic: content can be changed without a new version' }, 'dynamic')),
     h('div', { class: 'sub' }, 'priority ' + s.priority)));
+  }
+  renderACLList(ul);
+}
+
+function renderACLList(ul) {
+  ul.append(h('li', { class: 'group row' },
+    h('span', { class: 'grow' }, 'ACLs (IP lists)'),
+    editable() && h('button', { class: 'link', title: 'Add an ACL to this draft version', onclick: (e) => newACL(e.currentTarget) }, '+ New ACL')));
+  if (S.aclError) { ul.append(h('li', { class: 'empty' }, 'Could not list ACLs: ' + S.aclError)); return; }
+  if (!S.acls.length) { ul.append(h('li', { class: 'empty' }, 'No ACLs in this version.')); return; }
+  for (const a of [...S.acls].sort((x, y) => x.name.localeCompare(y.name))) {
+    ul.append(h('li', {
+      class: 'item' + (a.name === S.acl ? ' sel' : ''), tabIndex: 0,
+      onclick: () => selectACL(a.name),
+      onkeydown: (e) => { if (e.key === 'Enter') selectACL(a.name); },
+    },
+    h('div', { class: 'row' }, h('span', { class: 'grow', title: a.name }, a.name), h('span', { class: 'badge warn', title: 'Entries change live traffic without a new version' }, 'live entries')),
+    h('div', { class: 'sub' }, 'IP / CIDR list')));
   }
 }
 
@@ -437,6 +467,7 @@ async function renderEditor() {
     return;
   }
   if (!S.v) { box.append(h('div', { class: 'placeholder' }, S.sid ? 'This service has no versions.' : 'Select a service.')); return; }
+  if (S.acl) return renderACL(box);
   if (!S.sel) {
     box.append(h('div', { class: 'placeholder' },
       h('p', {}, 'Select a snippet on the left to view or edit it.'),
@@ -513,6 +544,8 @@ async function renderEditor() {
       h('button', { class: 'small', onclick: (e) => cloneVersion(S.v, e.currentTarget) }, `Clone v${S.v} to edit`)));
   }
 
+  if (isNew && typeof TEMPLATES !== 'undefined') box.append(templatePicker({ fName, fType, fPrio, ta: ed.ta }));
+
   box.append(h('div', { class: 'fields' },
     h('label', {}, 'Name', fName), h('label', {}, 'Type (subroutine)', fType), h('label', {}, 'Priority', fPrio),
     h('label', { class: 'check', title: isNew ? 'Dynamic snippets can be edited later without creating a new version' : 'Cannot be changed after creation' }, fDyn, 'Dynamic')));
@@ -531,6 +564,181 @@ async function renderEditor() {
     isNew && h('button', { onclick: async () => { if (await confirmDiscard()) selectSnippet(null); } }, 'Cancel')));
   if (isNew) setTimeout(() => fName.focus(), 0);
   onInput();
+}
+
+// "Start from template" for a new snippet (templates.js).
+function templatePicker({ fName, fType, fPrio, ta }) {
+  let applied = null; // the template last filled in, to tell whether the user changed it
+  const desc = h('span', { class: 'sub wrap' }, 'Bot-blocking starting points. Nothing changes on Fastly until you create the snippet, and it only reaches traffic when you activate the version.');
+  const sel = h('select', { 'aria-label': 'Start from template' },
+    h('option', { value: '' }, 'Blank snippet'), TEMPLATES.map((t, i) => h('option', { value: String(i) }, t.label)));
+  sel.addEventListener('change', async () => {
+    const t = TEMPLATES[Number(sel.value)];
+    if (!t) return;
+    const untouched = !ta.value.trim() || (applied && ta.value === applied.content);
+    if (!untouched && !(await ask('Replace the snippet content with this template?', { title: 'Use template', ok: 'Replace' }))) {
+      sel.value = '';
+      return;
+    }
+    const content = t.content.replaceAll('{{acl}}', (S.acls[0] && S.acls[0].name) || 'my_blocklist');
+    if (!fName.value.trim() || (applied && fName.value === applied.name)) fName.value = t.name;
+    fType.value = t.type;
+    fPrio.value = String(t.priority);
+    ta.value = content;
+    applied = { name: fName.value, content };
+    ta.dispatchEvent(new Event('input'));
+    desc.textContent = t.description;
+  });
+  return h('div', { class: 'template-row' }, h('label', {}, 'Start from template', sel), desc);
+}
+
+// ---------- rendering: ACL editor ----------
+const aclPath = (a) => svc() + '/acls/' + encodeURIComponent(a.id) + '/entries';
+const entryText = (e) => {
+  const sub = e.subnet == null || e.subnet === '' ? '' : '/' + e.subnet;
+  return e.ip + sub;
+};
+const entryNegated = (e) => String(e.negated) === '1' || e.negated === true;
+
+// Entries of an ACL are shared by every version that has it, so they are
+// live as soon as the active version has the ACL. Unknown counts as live.
+async function aclIsLive(a) {
+  const act = active();
+  if (!act) return false;
+  if (act.number === S.v) return true;
+  try { return (await aclsOf(act.number)).some((x) => x.id === a.id); } catch { return true; }
+}
+
+async function renderACL(box) {
+  const a = S.acls.find((x) => x.name === S.acl);
+  if (!a) { box.append(h('div', { class: 'placeholder' }, `ACL "${S.acl}" does not exist in v${S.v}.`)); return; }
+  const ro = S.readOnly;
+  box.append(h('div', { class: 'title-row' }, h('h1', {}, a.name), h('span', { class: 'badge' }, 'ACL'), h('span', { class: 'badge' }, 'v' + S.v)));
+  const live = await aclIsLive(a);
+  if (S.acl !== a.name || !box.isConnected) return;
+  if (!ro && live) {
+    box.append(h('div', { class: 'banner warn' },
+      h('strong', {}, 'Entries are live.'),
+      h('span', { class: 'grow' }, 'Adding or removing an entry changes traffic immediately, without a new version, on every version that has this ACL.')));
+  } else if (!ro) {
+    box.append(h('div', { class: 'banner info' },
+      h('span', { class: 'grow' }, `The active version does not have this ACL yet. Entries take effect when a version with it is activated; from then on, changes to them are live.`)));
+  }
+  box.append(h('p', { class: 'sub wrap' }, 'Match it in a snippet with ', h('code', {}, `client.ip ~ ${a.name}`),
+    ' (see the "Block IPs listed in an ACL" template). An ', h('code', {}, 'acl { }'), ' block written inside a snippet is plain VCL and is edited in that snippet instead.'));
+  const list = h('div', { class: 'spin' }, 'Loading entries…');
+  box.append(list);
+  let entries;
+  try { entries = await api('GET', aclPath(a)); } catch (e) { list.replaceWith(h('div', { class: 'banner err' }, 'Could not load entries: ' + e.message)); return; }
+  if (S.acl !== a.name || !box.isConnected) return;
+
+  if (!ro) {
+    const ta = h('textarea', { class: 'acl-input', spellcheck: false, placeholder: 'One IP or CIDR range per line, e.g.\n203.0.113.7\n198.51.100.0/24\n2001:db8::/48', 'aria-label': 'Entries to add' });
+    const comment = h('input', { type: 'text', placeholder: 'Comment (optional), e.g. scraper seen 29 Nov', maxLength: 255, 'aria-label': 'Comment' });
+    const neg = h('input', { type: 'checkbox' });
+    const addBtn = h('button', { class: 'primary', disabled: true }, 'Add to live list…');
+    // Keep what was typed across re-renders (e.g. after removing an entry).
+    const draft = S.aclDraft && S.aclDraft.acl === a.name ? S.aclDraft : null;
+    if (draft) { ta.value = draft.text; comment.value = draft.comment; addBtn.disabled = !ta.value.trim(); }
+    const keep = () => { S.aclDraft = { acl: a.name, text: ta.value, comment: comment.value }; addBtn.disabled = !ta.value.trim(); setDirty(!!ta.value.trim()); };
+    ta.addEventListener('input', keep);
+    comment.addEventListener('input', keep);
+    addBtn.textContent = live ? 'Add to live list…' : 'Add entries…';
+    addBtn.addEventListener('click', () => guarded(() => addACLEntries(a, entries, ta.value, comment.value, neg.checked, live), addBtn));
+    box.append(h('section', { class: 'acl-add' },
+      h('h2', {}, 'Add entries'), ta,
+      h('div', { class: 'actions' }, comment,
+        h('label', { class: 'check', title: 'Negated entries are exceptions: they exclude an address from a wider range' }, neg, 'Negate (exception)'),
+        addBtn)));
+  }
+
+  const filter = h('input', { type: 'search', placeholder: 'Filter', 'aria-label': 'Filter entries' });
+  const rows = entries.map((e) => {
+    const text = entryText(e);
+    return h('tr', { 'data-q': (text + ' ' + (e.comment || '')).toLowerCase() },
+      h('td', { class: 'mono' }, entryNegated(e) ? '!' + text : text, entryNegated(e) && h('span', { class: 'badge', style: 'margin-left:6px' }, 'exception')),
+      h('td', {}, e.comment || ''),
+      h('td', { class: 'sub' }, fmtDate(e.created_at)),
+      h('td', {}, !ro && h('button', { class: 'small danger', onclick: (ev) => removeACLEntry(a, e, ev.currentTarget, live) }, 'Remove')));
+  });
+  filter.addEventListener('input', () => {
+    const q = filter.value.trim().toLowerCase();
+    rows.forEach((r) => { r.hidden = !!q && !r.dataset.q.includes(q); });
+  });
+  list.replaceWith(h('section', { class: 'acl-list' },
+    h('div', { class: 'toolbar' }, h('h2', {}, `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`), entries.length > 8 && filter),
+    entries.length
+      ? h('div', { class: 'table-wrap' }, h('table', { class: 'acl-table' },
+        h('thead', {}, h('tr', {}, h('th', {}, 'Address'), h('th', {}, 'Comment'), h('th', {}, 'Added'), h('th', {}, ''))), h('tbody', {}, rows)))
+      : h('p', { class: 'sub' }, 'This ACL is empty.')));
+  if (editable()) {
+    box.append(h('div', { class: 'actions' }, h('span', { style: 'flex:1' }),
+      h('button', { class: 'danger', onclick: (e) => deleteACL(a, e.currentTarget) }, `Delete ACL from draft v${S.v}`)));
+  }
+}
+
+async function addACLEntries(a, entries, text, comment, negated, live) {
+  const have = new Set(entries.map(entryText));
+  const values = [...new Set(text.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean))];
+  const fresh = values.filter((v) => !have.has(v));
+  const skipped = values.length - fresh.length;
+  if (!fresh.length) { toast('All of these are already in the list.'); return; }
+  const n = fresh.length;
+  const ok = await ask(`Add ${n} entr${n === 1 ? 'y' : 'ies'} to ACL "${a.name}" on ${acct().name} › ${svcName()}?\n\n` +
+    `${fresh.slice(0, 8).join('\n')}${n > 8 ? `\n… and ${n - 8} more` : ''}\n\n` +
+    (live ? 'This takes effect on live traffic immediately.' : 'The active version does not use this ACL yet.') +
+    (skipped ? `\n${skipped} already listed, skipped.` : ''), live ? { title: 'Update live traffic', ok: 'Add live', danger: true } : { title: 'Add entries', ok: 'Add' });
+  if (!ok) return;
+  await api('PATCH', aclPath(a), { add: fresh.map((value) => ({ value, negated, comment })) });
+  toast(`Added ${n} entr${n === 1 ? 'y' : 'ies'} to "${a.name}"${live ? ' (live)' : ''}`);
+  S.aclDraft = null;
+  setDirty(false);
+  renderTab();
+}
+
+async function removeACLEntry(a, e, btn, live) {
+  if (!(await ask(`Remove ${entryText(e)} from ACL "${a.name}" on ${acct().name} › ${svcName()}?` +
+    (live ? '\n\nThis takes effect on live traffic immediately.' : ''),
+  { title: live ? 'Update live traffic' : 'Remove entry', ok: live ? 'Remove live' : 'Remove', danger: true }))) return;
+  await guarded(async () => {
+    await api('PATCH', aclPath(a), { remove: [e.id] });
+    toast(`Removed ${entryText(e)} from "${a.name}"${live ? ' (live)' : ''}`);
+    renderTab();
+  }, btn);
+}
+
+async function reloadACLs(selectName) {
+  delete S.aclCache[S.v];
+  S.acls = await aclsOf(S.v);
+  S.acl = selectName && S.acls.some((x) => x.name === selectName) ? selectName : null;
+  if (S.acl) S.sel = null;
+  setDirty(false);
+  await loadVersions();
+  renderAll();
+}
+
+async function newACL(btn) {
+  if (!(await confirmDiscard())) return;
+  const name = await ask(`Name of the new ACL in draft v${S.v}:\n\nLetters, digits and underscores, starting with a letter. Use it in VCL as client.ip ~ name.`,
+    { title: 'New ACL', ok: 'Create', input: { value: 'blocked_ips', label: 'ACL name' } });
+  if (name == null) return;
+  await guarded(async () => {
+    const n = name.trim();
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,254}$/.test(n)) throw new Error('Use letters, digits and underscores, starting with a letter.');
+    await api('POST', ver(S.v) + '/acls', { name: n });
+    toast(`Created ACL "${n}" in v${S.v}. It reaches traffic when you activate the version.`);
+    await reloadACLs(n);
+  }, btn);
+}
+
+async function deleteACL(a, btn) {
+  if (!(await ask(`Delete ACL "${a.name}" from draft v${S.v}?\n\nOther versions keep their copy. A snippet in v${S.v} that still uses it will fail validation.`,
+    { title: 'Delete ACL', ok: 'Delete', danger: true }))) return;
+  await guarded(async () => {
+    await api('DELETE', ver(S.v) + '/acls/' + encodeURIComponent(a.name));
+    toast(`Deleted ACL "${a.name}" from v${S.v}`);
+    await reloadACLs(null);
+  }, btn);
 }
 
 // ---------- rendering: changes tab ----------
@@ -595,7 +803,17 @@ function renderTab() {
   if (S.tab === 'changes') return renderChanges();
   return renderVCL();
 }
-function renderAll() { renderAccountSelect(); renderVersions(); renderVersionActions(); renderSnippets(); renderTab(); setHash(); }
+function renderView() {
+  const traffic = S.view === 'traffic';
+  $('.layout').hidden = traffic;
+  $('#dashboard').hidden = !traffic;
+  document.querySelectorAll('#view-switch button').forEach((b) => {
+    b.classList.toggle('on', b.dataset.view === S.view);
+    b.setAttribute('aria-pressed', String(b.dataset.view === S.view));
+  });
+  if (traffic) renderDashboard();
+}
+function renderAll() { renderAccountSelect(); renderVersions(); renderVersionActions(); renderSnippets(); renderTab(); setHash(); renderView(); }
 
 // ---------- accounts manager ----------
 async function loadAccounts() {
@@ -716,6 +934,7 @@ async function deleteAccount(a, btn, after) {
 // ---------- navigation ----------
 function resetService() {
   S.sid = null; S.versions = []; S.v = null; S.snippets = []; S.sel = null; S.cache = {}; S.dyn = {}; S.changesBase = null;
+  S.acls = []; S.acl = null; S.aclCache = {}; S.aclError = '';
 }
 
 async function selectAccount(aid, sid, v, sel, force) {
@@ -790,15 +1009,34 @@ async function selectVersion(n, sel, force) {
   if (!force && !(await confirmDiscard())) return;
   setDirty(false);
   S.v = n;
-  S.snippets = await snippetsOf(n);
-  S.sel = sel === NEW ? (editable() ? NEW : null) : sel && S.snippets.some((s) => s.name === sel) ? sel : null;
+  const [snips, acls] = await Promise.all([snippetsOf(n), aclsOf(n).catch((e) => e)]);
+  S.snippets = snips;
+  S.acls = acls instanceof Error ? [] : acls;
+  S.aclError = acls instanceof Error ? acls.message : '';
+  const aclName = typeof sel === 'string' && sel.startsWith('acl:') ? sel.slice(4) : null;
+  S.acl = aclName && S.acls.some((a) => a.name === aclName) ? aclName : null;
+  S.sel = S.acl ? null : sel === NEW ? (editable() ? NEW : null) : sel && S.snippets.some((s) => s.name === sel) ? sel : null;
   renderAll();
 }
 
 async function selectSnippet(name) {
-  if (name === S.sel) return;
+  if (name === S.sel && !S.acl) return;
   if (!(await confirmDiscard())) return;
+  S.aclDraft = null;
   S.sel = name;
+  S.acl = null;
+  S.tab = 'editor';
+  renderSnippets();
+  renderTab();
+  setHash();
+}
+
+async function selectACL(name) {
+  if (name === S.acl) return;
+  if (!(await confirmDiscard())) return;
+  S.aclDraft = null;
+  S.acl = name;
+  S.sel = null;
   S.tab = 'editor';
   renderSnippets();
   renderTab();
@@ -807,7 +1045,8 @@ async function selectSnippet(name) {
 
 async function refresh() {
   if (!(await confirmDiscard())) return;
-  const keep = { aid: S.aid, sid: S.sid, v: S.v, sel: S.sel };
+  dashInvalidate();
+  const keep = { aid: S.aid, sid: S.sid, v: S.v, sel: selToken() };
   await loadAccounts();
   await selectAccount(keep.aid, keep.sid, keep.v, keep.sel, true);
   toast('Reloaded from Fastly');
@@ -867,7 +1106,7 @@ async function cloneVersion(n, btn) {
     const nv = await api('POST', ver(n) + '/clone');
     toast(`Cloned v${n} → draft v${nv.number}`);
     await loadVersions();
-    await selectVersion(nv.number, S.sel, true);
+    await selectVersion(nv.number, selToken(), true);
   }, btn);
 }
 
@@ -929,10 +1168,11 @@ async function openActivate(n) {
       await guarded(async () => {
         await api('POST', ver(n) + '/activate');
         close();
-        toast(`v${n} is now active on ${account.name} › ${svcName()}`);
+        toast(`v${n} is now active on ${account.name} › ${svcName()}. Open Traffic to watch it take effect.`);
         S.cache = {};
+        dashInvalidate();
         await loadVersions();
-        await selectVersion(n, S.sel, true);
+        await selectVersion(n, selToken(), true);
       }, btn);
     } },
   ]);
@@ -971,11 +1211,18 @@ $('#manual-service').addEventListener('submit', (e) => {
 $('#new-snippet').addEventListener('click', () => selectSnippet(NEW));
 $('#refresh').addEventListener('click', (e) => guarded(refresh, e.currentTarget));
 $('#manage-accounts').addEventListener('click', () => openAccounts(false));
+document.querySelectorAll('#view-switch button').forEach((b) => b.addEventListener('click', () => {
+  if (S.view === b.dataset.view) return;
+  S.view = b.dataset.view;
+  store.set('view', S.view);
+  renderView();
+}));
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && S.tab === 'editor' && S.editor) { e.preventDefault(); S.editor.save(); }
 });
 
 (async function init() {
+  S.view = store.get('view') === 'traffic' ? 'traffic' : 'snippets';
   await guarded(async () => {
     await loadAccounts();
     if (!S.accounts.length) { renderAll(); if (S.canManage) openAccounts(true); return; }

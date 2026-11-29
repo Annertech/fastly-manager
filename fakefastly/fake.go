@@ -32,11 +32,18 @@ type Version struct {
 	Comment   string `json:"comment"`
 	UpdatedAt string `json:"updated_at"`
 	snippets  []*Snippet
+	acls      []aclRef
 }
 
 type service struct {
-	name     string
-	versions []*Version
+	name       string
+	versions   []*Version
+	activation []activation // in time order
+}
+
+type activation struct {
+	version int
+	at      time.Time
 }
 
 // TokenInfo describes a token the fake accepts (mirrors GET /tokens/self).
@@ -51,16 +58,17 @@ type Fake struct {
 	DenyList bool
 	tokens   map[string]TokenInfo
 
-	mu       sync.Mutex
-	services map[string]*service
-	order    []string
-	dynamic  map[string]string // dynamic snippet id -> live content
-	seq      int
+	mu         sync.Mutex
+	services   map[string]*service
+	order      []string
+	dynamic    map[string]string // dynamic snippet id -> live content
+	aclEntries map[string][]*ACLEntry
+	seq        int
 }
 
 // New returns an empty fake that accepts token with global scope.
 func New(token string) *Fake {
-	f := &Fake{tokens: map[string]TokenInfo{}, services: map[string]*service{}, dynamic: map[string]string{}}
+	f := &Fake{tokens: map[string]TokenInfo{}, services: map[string]*service{}, dynamic: map[string]string{}, aclEntries: map[string][]*ACLEntry{}}
 	f.AddToken(token, TokenInfo{Name: "default", Scope: "global"})
 	return f
 }
@@ -127,22 +135,29 @@ func (f *Fake) cloneLocked(svc *service, src *Version) *Version {
 		}
 		nv.snippets = append(nv.snippets, &c)
 	}
+	nv.acls = append([]aclRef(nil), src.acls...) // same ACL ids: entries are shared across versions
 	svc.versions = append(svc.versions, nv)
 	return nv
 }
 
-func (f *Fake) Activate(sid string, version int) {
+func (f *Fake) Activate(sid string, version int) { f.ActivateAt(sid, version, time.Now()) }
+
+// ActivateAt activates a version as of time t, so seeds can have history
+// that the fake traffic and event log reflect.
+func (f *Fake) ActivateAt(sid string, version int, t time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.activateLocked(f.services[sid], f.services[sid].versions[version-1])
+	f.activateLocked(f.services[sid], f.services[sid].versions[version-1], t)
 }
 
-func (f *Fake) activateLocked(svc *service, v *Version) {
+func (f *Fake) activateLocked(svc *service, v *Version, t time.Time) {
 	for _, o := range svc.versions {
 		o.Active = false
 	}
 	v.Active, v.Locked = true, true
-	v.UpdatedAt = now()
+	v.UpdatedAt = t.UTC().Format(time.RFC3339)
+	svc.activation = append(svc.activation, activation{v.Number, t})
+	sort.SliceStable(svc.activation, func(i, j int) bool { return svc.activation[i].at.Before(svc.activation[j].at) })
 }
 
 func (f *Fake) SetComment(sid string, version int, c string) {
@@ -209,6 +224,27 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	m := r.Method
 
+	// Traffic and event log (fake data, see traffic.go).
+	switch {
+	case len(seg) == 1 && seg[0] == "events" && m == "GET":
+		if len(tok.Services) > 0 {
+			fail(w, 403, "Unauthorized", "token cannot read account events")
+			return
+		}
+		f.events(w, r)
+		return
+	case len(seg) == 3 && seg[0] == "stats" && seg[1] == "service" && m == "GET":
+		if svc := f.serviceFor(w, tok, seg[2]); svc != nil {
+			f.stats(w, r, seg[2], svc)
+		}
+		return
+	case len(seg) == 5 && seg[0] == "v1" && seg[1] == "channel" && seg[3] == "ts" && m == "GET":
+		if svc := f.serviceFor(w, tok, seg[2]); svc != nil {
+			f.realtime(w, seg[2], svc, seg[4])
+		}
+		return
+	}
+
 	if len(seg) == 1 && seg[0] == "service" && m == "GET" {
 		if f.DenyList || len(tok.Services) > 0 {
 			fail(w, 403, "Unauthorized", "token cannot list services")
@@ -229,19 +265,8 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "Record not found", "")
 		return
 	}
-	if len(tok.Services) > 0 {
-		allowed := false
-		for _, id := range tok.Services {
-			allowed = allowed || id == seg[1]
-		}
-		if !allowed {
-			fail(w, 403, "Unauthorized", "token is not authorized for this service")
-			return
-		}
-	}
-	svc := f.services[seg[1]]
+	svc := f.serviceFor(w, tok, seg[1])
 	if svc == nil {
-		fail(w, 404, "Record not found", "service not found")
 		return
 	}
 	rest := seg[2:]
@@ -274,6 +299,9 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		fail(w, 404, "Record not found", "dynamic snippet not found")
+		return
+	case len(rest) == 3 && rest[0] == "acl" && rest[2] == "entries":
+		f.aclEntriesHandler(w, r, seg[1], svc, rest[1])
 		return
 	}
 
@@ -309,7 +337,7 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "Bad request", strings.Join(errs, "; "))
 			return
 		}
-		f.activateLocked(svc, v)
+		f.activateLocked(svc, v, time.Now())
 		writeJSON(w, 200, v)
 	case len(rest) == 1 && rest[0] == "validate" && m == "GET":
 		if errs := validate(v); len(errs) > 0 {
@@ -319,6 +347,8 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"status": "ok", "msg": nil, "errors": []string{}, "warnings": []string{}})
 	case len(rest) == 1 && rest[0] == "generated_vcl" && m == "GET":
 		writeJSON(w, 200, map[string]string{"content": f.generate(v)})
+	case len(rest) >= 1 && rest[0] == "acl":
+		f.aclHandler(w, r, seg[1], v, rest[1:], locked)
 	case len(rest) == 1 && rest[0] == "snippet" && m == "GET":
 		out := v.snippets
 		if out == nil {
@@ -395,6 +425,26 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// serviceFor returns the service a request names, after checking that the
+// token may use it. It writes the error itself and returns nil otherwise.
+func (f *Fake) serviceFor(w http.ResponseWriter, tok TokenInfo, sid string) *service {
+	if len(tok.Services) > 0 {
+		allowed := false
+		for _, id := range tok.Services {
+			allowed = allowed || id == sid
+		}
+		if !allowed {
+			fail(w, 403, "Unauthorized", "token is not authorized for this service")
+			return nil
+		}
+	}
+	svc := f.services[sid]
+	if svc == nil {
+		fail(w, 404, "Record not found", "service not found")
+	}
+	return svc
+}
+
 func activeNum(svc *service) int {
 	for _, v := range svc.versions {
 		if v.Active {
@@ -421,6 +471,9 @@ func (f *Fake) generate(v *Version) string {
 	}
 	var b strings.Builder
 	b.WriteString("pragma optional_param geoip_opt_in true;\n# Generated by fakefastly (not real Fastly output)\n\n")
+	for _, a := range v.acls {
+		b.WriteString(f.aclVCL(a))
+	}
 	for _, s := range snips {
 		if s.Type == "init" {
 			fmt.Fprintf(&b, "# Snippet %s : %s\n%s\n\n", s.Name, s.Priority, body(s))
@@ -449,13 +502,19 @@ func Demo(token string) *Fake {
 	f.AddSnippet(sid, 1, "Force TLS", "recv", 10, false, "if (!req.is_ssl) {\n  error 801 \"Force TLS\";\n}")
 	f.AddSnippet(sid, 1, "Security headers", "deliver", 100, false, "set resp.http.Strict-Transport-Security = \"max-age=31536000\";\nset resp.http.X-Frame-Options = \"DENY\";")
 	f.SetComment(sid, 1, "Initial config")
-	f.Activate(sid, 1)
+	t := time.Now()
+	f.ActivateAt(sid, 1, t.Add(-40*24*time.Hour))
 	f.Clone(sid, 1)
 	f.AddSnippet(sid, 2, "Block bad bots", "recv", 50, false, "if (req.http.User-Agent ~ \"(?i)(badbot|evilcrawler)\") {\n  error 403 \"Forbidden\";\n}")
 	f.AddSnippet(sid, 2, "IP blocklist", "recv", 5, true, "if (client.ip ~ blocklist) {\n  error 403;\n}")
 	f.AddSnippet(sid, 2, "ACLs", "init", 100, false, "acl blocklist {\n  \"192.0.2.0\"/24;\n}")
+	f.AddSnippet(sid, 2, "Block bot IPs", "recv", 6, false, "if (client.ip ~ bad_bot_ips) {\n  error 403 \"Forbidden\";\n}")
+	acl := f.AddACL(sid, 2, "bad_bot_ips")
+	f.AddACLEntry(sid, acl, "203.0.113.0", 24, false, "scraper range (demo)")
+	f.AddACLEntry(sid, acl, "198.51.100.23", -1, false, "credential stuffing (demo)")
+	f.AddACLEntry(sid, acl, "2001:db8:bad::", 48, false, "")
 	f.SetComment(sid, 2, "Bot blocking + dynamic IP blocklist")
-	f.Activate(sid, 2)
+	f.ActivateAt(sid, 2, t.Add(-5*time.Hour))
 	f.Clone(sid, 2)
 	f.SetComment(sid, 3, "WIP: cache tweaks")
 	f.AddSnippet(sid, 3, "Cache static assets", "fetch", 100, false, "if (req.url.ext ~ \"(?i)^(css|js|png|jpg|svg|woff2)$\") {\n  set beresp.ttl = 7d;\n}")
@@ -463,12 +522,12 @@ func Demo(token string) *Fake {
 	sid2 := "DEMOapiExampleService2"
 	f.AddService(sid2, "api.example.com (demo)")
 	f.AddSnippet(sid2, 1, "CORS", "deliver", 100, false, "set resp.http.Access-Control-Allow-Origin = \"*\";")
-	f.Activate(sid2, 1)
+	f.ActivateAt(sid2, 1, t.Add(-60*24*time.Hour))
 
 	sid3 := "DEMOstageExampleSvc03"
 	f.AddService(sid3, "stage.client2.example (demo)")
 	f.AddSnippet(sid3, 1, "Basic auth on stage", "recv", 1, false, "if (!req.http.Authorization) {\n  error 401 \"Restricted\";\n}")
-	f.Activate(sid3, 1)
+	f.ActivateAt(sid3, 1, t.Add(-10*24*time.Hour))
 
 	// Extra demo tokens: read-only, and one scoped to a single service (like a service-scoped token).
 	f.AddToken(token+"-readonly", TokenInfo{Name: "read only", Scope: "global:read"})

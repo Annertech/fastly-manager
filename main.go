@@ -56,6 +56,7 @@ func main() {
 
 	api := backend.NewAPI(store, backend.Options{
 		APIURL:    os.Getenv("FASTLY_API_URL"), // empty = https://api.fastly.com
+		RTURL:     os.Getenv("FASTLY_RT_URL"),  // empty = https://rt.fastly.com, or FASTLY_API_URL when set
 		CanManage: true,
 	})
 	app := NewApp(api)

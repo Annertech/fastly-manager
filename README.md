@@ -28,6 +28,16 @@ across several Fastly API tokens.
 - **Activation dialog**: names the account and service, validates the version, and lists every snippet change.
   The Activate button stays disabled while validation fails.
 - **Generated VCL**: view it, copy it, or save it to a file.
+- **Traffic page** (top-bar toggle **Snippets | Traffic**): Fastly's traffic stats for the selected service.
+  - Charts of requests, blocked responses (403 and 429), status classes, and cache vs origin load, with markers where versions were activated.
+  - **Before and after**: compares the same length of time on each side of an activation, or of any point you click on a chart.
+  - **Rules and their status codes**: which status code each rule in the active version returns, and how often Fastly counted it.
+  - **Live**: per-second traffic for the last few minutes, to watch an activation take effect.
+  - Bot management, Next-Gen WAF and DDoS counters appear when the service uses those products.
+- **ACLs (IP lists)**: listed under the snippets of each version.
+  - Add IPs or CIDR ranges (paste many at once) or remove them. Entries are versionless like dynamic snippets, so changes reach live traffic at once, after a confirmation.
+  - Create or delete an ACL in a draft version.
+- **Bot-rule templates**: "Start from template" when creating a snippet in a draft. Templates cover empty or scraper User-Agents, AI crawlers, countries, ASNs, IPs in an ACL, and probes for `.env`/`.git`/WordPress files.
 - An **audit log** of every change is written to `audit.log` in the app's data folder (server mode logs it to stderr).
 
 ## Install
@@ -106,6 +116,24 @@ Fastly versions are immutable once they have been activated (they are
 saving it changes live traffic immediately on every version that contains the
 snippet.
 
+## Is the new version blocking bots?
+
+Open **Traffic** and pick a range. Each activation shows as a marker `vN`. **Before and after** compares the hours on each side of the latest activation, or of a version you pick. Watch these numbers:
+
+- **Blocked share of requests** going up: your rules are answering more requests with 403/429.
+- **Origin fetches** going down: bots often request uncached URLs, so blocking them takes load off the origin.
+- **5xx share** staying flat: a jump right after an activation points at a broken rule.
+
+Shares are more reliable than raw rates over short windows, because traffic changes over the day. Turn on **Live** right after an activation to see the effect within seconds.
+
+**Per-rule counts.** Fastly's stats count responses per status code, not per rule. The rule table maps each rule to the code it returns (`error 403`, `set resp.status = 429`, …). It flags rules that share a code, since those cannot be told apart. To count a rule on its own, give it a code no other rule uses. Fastly counts 400, 401, 403, 404, 406, 416 and 429 individually, and the templates use 400 and 404 where that makes sense. A code's count also includes responses with that code from your origin. Exact per-rule counts need logs (log streaming or Fastly's Log Explorer), which this app does not read.
+
+**Limits.**
+- Fastly keeps per-minute stats for about a day, so the 7- and 30-day ranges are per hour.
+- The newest minutes can still grow for up to ~15 minutes.
+- Activation times come from Fastly's event log. If a token cannot read the event log, the app uses the version's last-updated time and marks it `≈`. In that case, click the chart where the change starts to compare at that exact point.
+- If a token cannot read stats at all, the page says so. Live (real-time) data may still work.
+
 ## Web / Docker mode (optional)
 
 The same UI also runs as a local web app, for a shared server or if you
@@ -130,6 +158,7 @@ Without Docker: `go run ./cmd/server`.
 | `LISTEN` | `127.0.0.1:8080` | Listen address. A non-loopback address requires basic auth (or `INSECURE_NO_AUTH=1`). |
 | `INSECURE_NO_AUTH` | off | `1` allows a non-loopback `LISTEN` without basic auth. docker-compose sets it because the port is published on `127.0.0.1` only. |
 | `FASTLY_API_URL` | `https://api.fastly.com` | Fastly API base URL (used with the fake Fastly for development). |
+| `FASTLY_RT_URL` | `https://rt.fastly.com`, or `FASTLY_API_URL` when that is set | Fastly real-time stats base URL. |
 | `ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Accepted `Host` values (DNS-rebinding protection); `*` disables the check. |
 
 If you expose the web mode beyond localhost, set basic auth and put TLS in
@@ -141,11 +170,16 @@ front of it. Anyone who can reach the page can activate configuration.
   backend attaches the token. After you save a token, the UI only ever shows
   its last four characters.
 - The desktop app opens no network port. The UI calls the backend in-process.
-- Only a fixed allowlist of Fastly endpoints is reachable: service list and details, versions, snippets,
-  clone, validate, activate, generated VCL, and `tokens/self`. Backends,
-  domains, purging and so on cannot be touched.
+- Only a fixed allowlist of Fastly endpoints is reachable:
+  - service list and details, versions, snippets, clone, validate, activate, generated VCL, and `tokens/self`
+  - ACLs and their entries
+  - read-only traffic stats (historical, real-time) and version activations from the event log
+
+  Backends, domains, purging and so on cannot be touched. Stats parameters are validated and rebuilt by the
+  backend, and responses are cut down to the fields the UI uses.
 - A service restriction on an account is enforced by the backend, not just
-  hidden in the UI. Read-only accounts are refused writes on the backend.
+  hidden in the UI. Read-only accounts are refused writes on the backend,
+  including ACL entry changes.
 - Web mode adds CSRF protection (a required custom header), a `Host`
   allowlist, and optional basic auth.
 
@@ -153,8 +187,10 @@ front of it. Anyone who can reach the page can activate configuration.
 
 ```
 main.go, app.go      desktop entry (Wails); app.go holds the methods bound into the UI
-backend/             API, account store, keychain/file vaults, web-mode middleware
-frontend/            plain HTML/CSS/JS, no build step
+backend/             API, account store, keychain/file vaults, web-mode middleware,
+                     traffic stats (stats.go), ACL entries (acl.go)
+frontend/            plain HTML/CSS/JS, no build step (dashboard.js = Traffic page,
+                     templates.js = snippet templates)
 cmd/server/          web/Docker entry
 fakefastly/, cmd/fakefastly/   in-memory fake of the Fastly API, for tests and demos
 ```
@@ -162,6 +198,7 @@ fakefastly/, cmd/fakefastly/   in-memory fake of the Fastly API, for tests and d
 ```bash
 go test ./backend
 go run ./cmd/fakefastly &     # fake API on :8099; tokens demo, demo-readonly, demo-stage
+                              # (also serves made-up traffic, real-time data, events and ACLs)
 FASTLY_API_URL=http://127.0.0.1:8099 go run ./cmd/server   # or: ... wails dev
 ```
 

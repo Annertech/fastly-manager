@@ -3,5 +3,5 @@ package frontend
 
 import "embed"
 
-//go:embed index.html app.js app.css favicon.svg
+//go:embed index.html app.js app.css favicon.svg dashboard.js templates.js
 var Assets embed.FS
