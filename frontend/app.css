@@ -4,6 +4,7 @@
   --ok: #1a7f37; --ok-bg: #dcf5e3; --warn: #8a5a00; --warn-bg: #fff3cd; --err: #b42318; --err-bg: #fde7e5;
   --info: #1d5fd1; --info-bg: #e3edff;
   --sel: #e8efff; --add-bg: #e6f6ea; --del-bg: #fde8e7; --add-fg: #116329; --del-fg: #a2231a;
+  --add-hl: #abe9bc; --del-hl: #f8bcb7;
   --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
   /* chart series, fixed order (validated for colour-vision deficiency on --panel) */
   --series-1: #2a78d6; --series-2: #eb6834; --series-3: #1baf7a; --series-4: #eda100;
@@ -17,6 +18,7 @@
     --ok: #4ac26b; --ok-bg: #12301c; --warn: #e3b341; --warn-bg: #33290f; --err: #ff7b72; --err-bg: #3a1614;
     --info: #7aa7ff; --info-bg: #15233f;
     --sel: #1d2a44; --add-bg: #12301c; --del-bg: #3a1614; --add-fg: #7ee29b; --del-fg: #ffa198;
+    --add-hl: #1f6b36; --del-hl: #7a2620;
     --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500;
     --grid: #232a33; --axis: #3a424e;
     color-scheme: dark;
@@ -120,6 +122,8 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border); border-bottom-wid
 .diff .ln.add { background: var(--add-bg); color: var(--add-fg); }
 .diff .ln.del { background: var(--del-bg); color: var(--del-fg); }
 .diff .ln.add span.m, .diff .ln.del span.m { color: inherit; }
+.diff .ln.add span.w { background: var(--add-hl); border-radius: 2px; }
+.diff .ln.del span.w { background: var(--del-hl); border-radius: 2px; }
 .diff .hunk { color: var(--muted); background: var(--panel-2); padding: 2px 12px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .diff .none { padding: 10px 12px; color: var(--muted); font-family: system-ui, sans-serif; }
 

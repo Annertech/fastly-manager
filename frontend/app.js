@@ -256,8 +256,86 @@ function diffOps(aText, bText) {
   });
 }
 
+// ---------- word diff inside changed lines ----------
+// Words, runs of spaces, and single punctuation characters, so a regex
+// change like `^/(foo|bar)/` -> `^/(foo|baz)/` marks just `bar`/`baz`.
+const WD_TOKEN = /[A-Za-z0-9_]+|\s+|[^A-Za-z0-9_\s]/g;
+
+// Token LCS of two lines. Returns segments [[text, changed], ...] for each
+// side, or null when the lines share too little to be worth highlighting.
+function wordDiff(aLine, bLine) {
+  const a = aLine.match(WD_TOKEN) || [], b = bLine.match(WD_TOKEN) || [];
+  const n = a.length, m = b.length;
+  if (!n || !m || n * m > 250000) return null;
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const ops = []; // [kind, token]: '=' both sides, '-' a only, '+' b only
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { ops.push(['=', a[i]]); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) ops.push(['-', a[i++]]);
+    else ops.push(['+', b[j++]]);
+  }
+  while (i < n) ops.push(['-', a[i++]]);
+  while (j < m) ops.push(['+', b[j++]]);
+  // Similarity on non-blank characters: below 40% the lines are unrelated.
+  const len = (t) => t.replace(/\s+/g, '').length;
+  const denom = len(aLine) + len(bLine);
+  const same = ops.reduce((acc, [k, t]) => acc + (k === '=' ? 2 * len(t) : 0), 0);
+  if (!denom || same / denom < 0.4) return null;
+  // Absorb tiny equal runs (1-2 chars) sandwiched between changes, so the
+  // highlight reads as one block instead of confetti.
+  const out = [];
+  for (let x = 0; x < ops.length;) {
+    if (ops[x][0] !== '=') { out.push(ops[x++]); continue; }
+    let y = x;
+    while (y < ops.length && ops[y][0] === '=') y++;
+    const run = ops.slice(x, y), chars = run.reduce((c, [, t]) => c + t.length, 0);
+    if (out.length && y < ops.length && chars <= 2) {
+      run.forEach(([, t]) => out.push(['-', t]));
+      run.forEach(([, t]) => out.push(['+', t]));
+    } else out.push(...run);
+    x = y;
+  }
+  const side = (skip) => {
+    const segs = [];
+    for (const [k, t] of out) {
+      if (k === skip) continue;
+      const ch = k !== '=';
+      if (segs.length && segs[segs.length - 1][1] === ch) segs[segs.length - 1][0] += t;
+      else segs.push([t, ch]);
+    }
+    return segs;
+  };
+  return { a: side('+'), b: side('-') };
+}
+
+// Pair the removed and added lines of each change block (a run of '-'
+// followed by a run of '+') by position and attach word segments.
+function addWordDiffs(ops) {
+  for (let i = 0; i < ops.length;) {
+    if (ops[i].t !== '-') { i++; continue; }
+    let d = i; while (d < ops.length && ops[d].t === '-') d++;
+    let e = d; while (e < ops.length && ops[e].t === '+') e++;
+    const pairs = Math.min(d - i, e - d);
+    for (let k = 0; k < pairs; k++) {
+      const w = wordDiff(ops[i + k].l, ops[d + k].l);
+      if (w) { ops[i + k].w = w.a; ops[d + k].w = w.b; }
+    }
+    i = e;
+  }
+  return ops;
+}
+
+function diffText(o) {
+  if (!o.w) return o.l || ' ';
+  return o.w.map(([t, ch]) => ch ? h('span', { class: 'w' }, t) : t);
+}
+
 function diffView(aText, bText, ctx = 3) {
-  const ops = diffOps(aText ?? '', bText ?? '');
+  const ops = addWordDiffs(diffOps(aText ?? '', bText ?? ''));
   const box = h('div', { class: 'diff' });
   if (!ops.some((o) => o.t !== ' ')) {
     box.append(h('div', { class: 'none' }, 'No differences.'));
@@ -275,7 +353,7 @@ function diffView(aText, bText, ctx = 3) {
     prevKept = true;
     box.append(h('div', { class: 'ln ' + (o.t === '+' ? 'add' : o.t === '-' ? 'del' : 'ctx') },
       h('span', { class: 'n' }, o.a ?? ''), h('span', { class: 'n' }, o.b ?? ''),
-      h('span', { class: 'm' }, o.t), h('span', {}, o.l || ' ')));
+      h('span', { class: 'm' }, o.t), h('span', {}, diffText(o))));
   });
   return box;
 }
