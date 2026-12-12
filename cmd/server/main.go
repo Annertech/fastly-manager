@@ -85,6 +85,10 @@ func main() {
 		}, tok)
 	}
 
+	if tok := os.Getenv("UPSUN_API_TOKEN"); tok != "" {
+		store.SetUpsunStatic(tok)
+	}
+
 	sec := backend.WebSecurity{
 		AllowedHosts: splitList(envOr("ALLOWED_HOSTS", "localhost,127.0.0.1,::1")),
 		BasicUser:    os.Getenv("BASIC_AUTH_USER"),
@@ -94,10 +98,12 @@ func main() {
 		log.Fatal("set both BASIC_AUTH_USER and BASIC_AUTH_PASS, or neither")
 	}
 	opts := backend.Options{
-		APIURL:    os.Getenv("FASTLY_API_URL"),
-		RTURL:     os.Getenv("FASTLY_RT_URL"),
-		ReadOnly:  truthy(os.Getenv("READ_ONLY")),
-		CanManage: !truthy(os.Getenv("DISABLE_ACCOUNT_MANAGEMENT")),
+		APIURL:       os.Getenv("FASTLY_API_URL"),
+		RTURL:        os.Getenv("FASTLY_RT_URL"),
+		UpsunAPIURL:  os.Getenv("UPSUN_API_URL"),
+		UpsunAuthURL: os.Getenv("UPSUN_AUTH_URL"),
+		ReadOnly:     truthy(os.Getenv("READ_ONLY")),
+		CanManage:    !truthy(os.Getenv("DISABLE_ACCOUNT_MANAGEMENT")),
 	}
 	listen := envOr("LISTEN", "127.0.0.1:8080")
 	if sec.BasicUser == "" && !loopback(listen) && !truthy(os.Getenv("INSECURE_NO_AUTH")) {

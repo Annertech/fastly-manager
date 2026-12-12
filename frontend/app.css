@@ -321,6 +321,24 @@ code { font: 12.5px var(--mono); background: var(--panel-2); padding: 0 4px; bor
 .purge-all { border-color: color-mix(in srgb, var(--err) 40%, var(--border)); }
 @media (max-width: 1000px) { .purge-grid { grid-template-columns: minmax(0, 1fr); } }
 
+/* ---------- Threats page ---------- */
+.threat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 1000px) { .threat-grid { grid-template-columns: minmax(0, 1fr); } }
+.threat-table { max-height: 340px; }
+.threat-table td.tkey { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.threat-table td.pick { width: 1%; }
+.threat-table td.num, .threat-table th.num { text-align: right; }
+.threat-table tr.unusual td.tkey code { font-weight: 600; }
+.threat-unusual { border-color: color-mix(in srgb, var(--warn) 50%, var(--border)); }
+.threat-timeline svg { width: 100%; height: 90px; display: block; }
+.threat-timeline .area { fill-opacity: .85; }
+.threat-axis { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.threat-axis .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; }
+details.card > summary { cursor: pointer; }
+.threat-actions { position: sticky; bottom: 0; display: flex; gap: 10px; align-items: center; padding: 10px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 -2px 10px rgba(0,0,0,.08); }
+.threat-actions[hidden] { display: none; }
+.threat-prompt { min-height: 320px; font-size: 12px; }
+
 /* ---------- port between environments ---------- */
 .port-sides { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 12px; align-items: start; }
 .port-sides > button { align-self: center; }

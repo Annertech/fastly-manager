@@ -58,6 +58,7 @@ const S = {
   accounts: [], vault: '', vaultWarning: '', canManage: true,
   aid: null, services: [], sid: null, versions: [], v: null, snippets: [], sel: null,
   readOnly: false, dirty: false, tab: 'editor', view: 'snippets',
+  prefill: null,     // new-snippet fields from the Threats page, see threats.js
   acls: [], acl: null, // ACLs of the selected version; acl = selected ACL name
   aclCache: {},     // version number -> ACL list (locked versions only)
   dicts: [], dict: null, dictCache: {}, // the same for edge dictionaries
@@ -676,7 +677,8 @@ async function renderEditor() {
     return;
   }
   const isNew = S.sel === NEW;
-  const s = isNew ? { name: '', type: 'recv', priority: '100', dynamic: '0', content: '' } : S.snippets.find((x) => x.name === S.sel);
+  if (!isNew) S.prefill = null;
+  const s = isNew ? { name: '', type: 'recv', priority: '100', dynamic: '0', content: '', ...(S.prefill || {}) } : S.snippets.find((x) => x.name === S.sel);
   if (!s) { box.append(h('div', { class: 'placeholder' }, `Snippet "${S.sel}" does not exist in v${S.v}.`)); return; }
 
   const dyn = isDyn(s);
@@ -1218,16 +1220,18 @@ function renderTab() {
   return renderVCL();
 }
 function renderView() {
-  const traffic = S.view === 'traffic', purge = S.view === 'purge';
-  $('.layout').hidden = traffic || purge;
+  const traffic = S.view === 'traffic', purge = S.view === 'purge', threats = S.view === 'threats';
+  $('.layout').hidden = traffic || purge || threats;
   $('#dashboard').hidden = !traffic;
   $('#purge').hidden = !purge;
+  $('#threats').hidden = !threats;
   document.querySelectorAll('#view-switch button').forEach((b) => {
     b.classList.toggle('on', b.dataset.view === S.view);
     b.setAttribute('aria-pressed', String(b.dataset.view === S.view));
   });
   if (traffic) renderDashboard();
   if (purge) renderPurge();
+  if (threats) renderThreats();
 }
 function renderAll() { renderAccountSelect(); renderVersions(); renderVersionActions(); renderSnippets(); renderTab(); setHash(); renderView(); }
 
@@ -1767,7 +1771,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 (async function init() {
-  S.view = ['traffic', 'purge'].includes(store.get('view')) ? store.get('view') : 'snippets';
+  S.view = ['traffic', 'purge', 'threats'].includes(store.get('view')) ? store.get('view') : 'snippets';
   S.changesWhere = store.get('changesWhere') === 'other' ? 'other' : 'service';
   await guarded(async () => {
     await loadAccounts();

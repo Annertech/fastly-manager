@@ -43,7 +43,7 @@ func setup(t *testing.T, opts Options) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts.APIURL = up.URL
+	opts.APIURL, opts.UpsunAPIURL, opts.UpsunAuthURL = up.URL, up.URL, up.URL
 	assets := fstest.MapFS{"index.html": {Data: []byte("<title>Fastly Manager</title>")}}
 	s := httptest.NewServer(WebHandler(NewAPI(store, opts), assets, WebSecurity{AllowedHosts: []string{"127.0.0.1"}}))
 	t.Cleanup(s.Close)
@@ -1140,4 +1140,263 @@ func TestClients(t *testing.T) {
 	rec := httptest.NewRecorder()
 	locked.ServeHTTP(rec, req)
 	must(t, 403, rec.Code, rec.Body.String())
+}
+
+func TestThreats(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	base := "/api/accounts/" + a + "/services/"
+	const scanner = "Mozilla/5.0 (compatible; FooScan/2.1; +http://scan.example)"
+
+	code, body := e.call("GET", base+sidOther+"/threats?window=1h", "")
+	must(t, 200, code, body)
+	var rep threatReport
+	if err := json.Unmarshal([]byte(body), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Total < 120 || rep.Blocked == 0 || rep.PrevTotal == 0 || rep.Workspace["mode"] != "block" || rep.Truncated {
+		t.Fatalf("totals: %+v", rep)
+	}
+	find := func(rows []threatRow, key string) *threatRow {
+		for i := range rows {
+			if rows[i].Key == key {
+				return &rows[i]
+			}
+		}
+		return nil
+	}
+	if r := find(rep.Top["ua"], scanner); r == nil || !r.New || !r.Unusual || r.Count != 120 || r.Blocked != 40 {
+		t.Fatalf("scanner UA: %+v", rep.Top["ua"])
+	}
+	if r := find(rep.Top["path"], "/wp-login.php"); r == nil || !r.New {
+		t.Fatalf("paths: %+v", rep.Top["path"])
+	}
+	if r := find(rep.Top["net"], "192.0.2.0/24"); r == nil || r.Count < 120 {
+		t.Fatalf("nets: %+v", rep.Top["net"])
+	}
+	if r := find(rep.Top["path"], "/search"); r == nil || r.New || r.Unusual {
+		t.Fatalf("steady noise must not be new: %+v", r)
+	}
+	if find(rep.Unusual, scanner) == nil || len(rep.Sample) == 0 || strings.Contains(rep.Sample[0].Path, "?") {
+		t.Fatalf("unusual/sample: %+v %+v", rep.Unusual, rep.Sample)
+	}
+	if len(rep.Timeline) < 60 || rep.Events["status"] != "ok" {
+		t.Fatalf("timeline/events: %d %+v", len(rep.Timeline), rep.Events)
+	}
+
+	code, body = e.call("GET", base+sidOther+"/threats?window=7d", "")
+	must(t, 400, code, body)
+
+	// No NGWAF on www: answered, not an error, and a workspace may be picked.
+	code, body = e.call("GET", base+sid+"/threats", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"reason":"legacy_edge"`) || !strings.Contains(body, "Signal Sciences") || !strings.Contains(body, `"can_pick":true`) {
+		t.Fatal(body)
+	}
+	code, body = e.call("GET", base+sid+"/threats/workspaces", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "wsDemo0001") {
+		t.Fatal(body)
+	}
+	code, body = e.call("GET", base+sid+"/threats?window=15m&workspace=wsDemo0001", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "FooScan") {
+		t.Fatal(body)
+	}
+	code, body = e.call("GET", base+sid+"/threats?workspace=bad%2Fid", "")
+	must(t, 400, code, body)
+
+	// A service-restricted account may not pick workspaces.
+	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sid + `"]}`)
+	code, body = e.call("GET", "/api/accounts/"+restricted+"/services/"+sid+"/threats?workspace=wsDemo0001", "")
+	must(t, 403, code, body)
+	code, body = e.call("GET", "/api/accounts/"+restricted+"/services/"+sid+"/threats/workspaces", "")
+	must(t, 403, code, body)
+	code, body = e.call("GET", "/api/accounts/"+restricted+"/services/"+sidOther+"/threats", "")
+	must(t, 403, code, body)
+
+	// A service-scoped token cannot read NGWAF: reported, not a failure.
+	stage := e.addAccount(`{"name":"S","token":"tok-stage"}`)
+	code, body = e.call("GET", "/api/accounts/"+stage+"/services/"+sidStage+"/threats", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "may not read") {
+		t.Fatal(body)
+	}
+
+	// The prompt: masked IPs by default, VCL only on request.
+	prompt := func(svc, q string) string {
+		t.Helper()
+		code, body := e.call("GET", base+svc+"/threats/prompt?window=1h"+q, "")
+		must(t, 200, code, body)
+		var out struct{ Prompt string }
+		_ = json.Unmarshal([]byte(body), &out)
+		if !strings.Contains(out.Prompt, "FooScan/2.1") || !strings.Contains(out.Prompt, "/wp-login.php") {
+			t.Fatalf("prompt: %s", out.Prompt)
+		}
+		return out.Prompt
+	}
+	if p := prompt(sidOther, ""); !strings.Contains(p, `service "api.example.com (demo)"`) || strings.Contains(p, "192.0.2.10 ") || !strings.Contains(p, "192.0.2.0/24") || strings.Contains(p, "```vcl") {
+		t.Fatalf("masked prompt: %s", p)
+	}
+	// www has recv snippets in its active version; its workspace is picked.
+	if p := prompt(sid, "&workspace=wsDemo0001&mask_ips=0&vcl=1"); !strings.Contains(p, "192.0.2.10") || !strings.Contains(p, "```vcl") ||
+		!strings.Contains(p, `snippet "Block bad bots"`) || !strings.Contains(p, "dynamic snippet, content not included") {
+		t.Fatalf("full prompt: %s", p)
+	}
+}
+
+func TestUpsun(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	base := "/api/accounts/" + a + "/services/"
+	upTok := e.fake.UpsunToken()
+	const probe = "Mozilla/5.0 (compatible; BarProbe/3.0)"
+
+	// The token is checked with Upsun, stored in the vault, never echoed.
+	code, body := e.call("GET", "/api/upsun", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"configured":false`) {
+		t.Fatal(body)
+	}
+	code, body = e.call("PUT", "/api/upsun", `{"token":"wrong-token"}`)
+	must(t, 400, code, body)
+	code, body = e.call("PUT", "/api/upsun", `{"token":"`+upTok+`"}`)
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"configured":true`) || strings.Contains(body, upTok) {
+		t.Fatal(body)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.dir, "upsun.json")); strings.Contains(string(b), upTok) {
+		t.Fatal("token written to upsun.json")
+	}
+
+	// Before linking, www (legacy edge, no NGWAF) offers the link.
+	code, body = e.call("GET", base+sid+"/threats", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"linked":false`) || !strings.Contains(body, `"can_manage":true`) {
+		t.Fatal(body)
+	}
+
+	// Linking checks the project; an empty environment means the default branch.
+	for _, bad := range []string{`{"project":"Bad/x"}`, `{"project":"nope"}`, `{"project":"demoproj01","environment":"other"}`, `{"project":"demoproj01","extra":1}`} {
+		code, body = e.call("PUT", base+sid+"/upsun", bad)
+		must(t, 400, code, body)
+	}
+	code, body = e.call("PUT", base+sid+"/upsun", `{"project":"demoproj01"}`)
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"environment":"main"`) {
+		t.Fatal(body)
+	}
+
+	code, body = e.call("GET", base+sid+"/threats?window=1h", "")
+	must(t, 200, code, body)
+	var rep threatReport
+	if err := json.Unmarshal([]byte(body), &rep); err != nil {
+		t.Fatal(err)
+	}
+	find := func(rows []threatRow, key string) *threatRow {
+		for i := range rows {
+			if rows[i].Key == key {
+				return &rows[i]
+			}
+		}
+		return nil
+	}
+	if rep.Source != "upsun" || rep.Total < 400 || rep.PrevTotal == 0 || len(rep.Sources) != 1 || len(rep.Timeline) < 60 {
+		t.Fatalf("report: %+v", rep)
+	}
+	if r := find(rep.Top["ua"], probe); r == nil || !r.New || !r.Unusual {
+		t.Fatalf("probe UA: %+v", rep.Top["ua"])
+	}
+	if r := find(rep.Top["path"], "/wp-login.php"); r == nil || !r.New {
+		t.Fatalf("paths: %+v", rep.Top["path"])
+	}
+	if r := find(rep.Top["net"], "198.51.100.0/24"); r == nil || r.Count < 232 || r.Count > 248 { // 60 steps of 4 probes, give or take one at the edges
+		t.Fatalf("nets: %+v", rep.Top["net"])
+	}
+	if r := find(rep.Top["ua"], "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"); r == nil || r.New || r.Unusual {
+		t.Fatalf("steady bot must not be new: %+v", r)
+	}
+	if find(rep.Top["status"], "4XX") == nil || find(rep.Unusual, probe) == nil {
+		t.Fatalf("status/unusual: %+v %+v", rep.Top["status"], rep.Unusual)
+	}
+
+	// Status filter, and the 24 h window outlives Upsun's retention for its baseline.
+	code, body = e.call("GET", base+sid+"/threats?window=1h&codes=404", "")
+	must(t, 200, code, body)
+	rep = threatReport{}
+	_ = json.Unmarshal([]byte(body), &rep)
+	if r := find(rep.Top["status"], "2XX"); r != nil || find(rep.Top["status"], "4XX") == nil {
+		t.Fatalf("404 filter: %+v", rep.Top["status"])
+	}
+	code, body = e.call("GET", base+sid+"/threats?window=1h&codes=4xx", "") // sent as codes[], Upsun answers 500 to code_slots[]
+	must(t, 200, code, body)
+	rep = threatReport{}
+	_ = json.Unmarshal([]byte(body), &rep)
+	if rep.Source != "upsun" || find(rep.Top["status"], "2XX") != nil || find(rep.Top["path"], "/wp-login.php") == nil {
+		t.Fatalf("4xx filter: %s", body)
+	}
+	code, body = e.call("GET", base+sid+"/threats?codes=200", "")
+	must(t, 400, code, body)
+	code, body = e.call("GET", base+sid+"/threats?window=24h", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "keeps HTTP metrics") {
+		t.Fatal(body)
+	}
+
+	// The prompt describes the source.
+	code, body = e.call("GET", base+sid+"/threats/prompt?window=1h", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "Upsun") || !strings.Contains(body, "BarProbe/3.0") || strings.Contains(body, "Next-Gen WAF already blocks") {
+		t.Fatal(body)
+	}
+
+	// A service with NGWAF and a link uses NGWAF and offers the switch.
+	code, body = e.call("PUT", base+sidOther+"/upsun", `{"project":"demoproj01","environment":"main"}`)
+	must(t, 200, code, body)
+	code, body = e.call("GET", base+sidOther+"/threats", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"source":"ngwaf"`) || !strings.Contains(body, `"sources":["ngwaf","upsun"]`) {
+		t.Fatal(body[:300])
+	}
+	code, body = e.call("GET", base+sidOther+"/threats?source=upsun", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"source":"upsun"`) || !strings.Contains(body, `"sources":["ngwaf","upsun"]`) {
+		t.Fatal(body[:300])
+	}
+	code, body = e.call("GET", base+sidOther+"/threats?source=x", "")
+	must(t, 400, code, body)
+
+	// Linking is app configuration: allowed on read-only accounts, but only
+	// for their services and only with account management.
+	ro := e.addAccount(`{"name":"RO","token":"tok","read_only":true,"service_ids":["` + sid + `"]}`)
+	code, body = e.call("PUT", "/api/accounts/"+ro+"/services/"+sid+"/upsun", `{"project":"demoproj01"}`)
+	must(t, 200, code, body)
+	code, body = e.call("PUT", "/api/accounts/"+ro+"/services/"+sidOther+"/upsun", `{"project":"demoproj01"}`)
+	must(t, 403, code, body)
+	code, body = e.call("PUT", base+sidOther+"/upsun", `{"project":""}`)
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"linked":false`) {
+		t.Fatal(body)
+	}
+
+	// Links and the token survive a restart.
+	s2, err := OpenStore(e.dir, NewFileVault(e.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, ok := s2.UpsunLink(sid); !ok || l.Environment != "main" {
+		t.Fatalf("link not kept: %+v", l)
+	}
+	if tok, err := s2.UpsunToken(); err != nil || tok != upTok {
+		t.Fatalf("token not kept: %v", err)
+	}
+
+	// An env-defined token cannot be changed in the UI.
+	e.store.SetUpsunStatic("env-token")
+	code, body = e.call("PUT", "/api/upsun", `{"token":""}`)
+	must(t, 400, code, body)
+
+	m := setup(t, Options{CanManage: false})
+	code, body = m.call("PUT", "/api/upsun", `{"token":"x"}`)
+	must(t, 403, code, body)
 }

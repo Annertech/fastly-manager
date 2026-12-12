@@ -153,6 +153,7 @@ type Store struct {
 	static   map[string]string // env-defined accounts: id -> token (memory only)
 	cache    map[string]string // token cache, avoids a keychain lookup per request
 	Warning  string            // shown in the UI (e.g. keychain unavailable)
+	upsun    upsunState        // Upsun API token and service links, see upsun.go
 }
 
 func OpenStore(dir string, vault TokenVault) (*Store, error) {
@@ -171,6 +172,9 @@ func OpenStore(dir string, vault TokenVault) (*Store, error) {
 			a.Managed = true
 			s.accounts = append(s.accounts, a)
 		}
+	}
+	if err := s.loadUpsun(dir); err != nil {
+		return nil, err
 	}
 	return s, nil
 }

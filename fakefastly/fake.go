@@ -58,6 +58,9 @@ type Fake struct {
 	// DenyList makes GET /service fail with 403 for every token.
 	DenyList bool
 	tokens   map[string]TokenInfo
+	// upsunToken is the Upsun API token the fake Upsun endpoints accept
+	// (upsun.go): the Fastly token name plus "-upsun".
+	upsunToken string
 
 	mu         sync.Mutex
 	services   map[string]*service
@@ -76,7 +79,8 @@ type Fake struct {
 // New returns an empty fake that accepts token with global scope.
 func New(token string) *Fake {
 	f := &Fake{tokens: map[string]TokenInfo{}, services: map[string]*service{}, dynamic: map[string]string{}, aclEntries: map[string][]*ACLEntry{},
-		dictItems: map[string][]*DictItem{}, products: map[string]map[string]map[string]any{}, workspaces: map[string]*workspace{}, domains: map[string][]string{}}
+		dictItems: map[string][]*DictItem{}, products: map[string]map[string]map[string]any{}, workspaces: map[string]*workspace{}, domains: map[string][]string{},
+		upsunToken: token + "-upsun"}
 	f.AddToken(token, TokenInfo{Name: "default", Scope: "global"})
 	return f
 }
@@ -207,7 +211,13 @@ func validate(v *Version) []string {
 	return errs
 }
 
+// UpsunToken is the Upsun API token the fake accepts.
+func (f *Fake) UpsunToken() string { return f.upsunToken }
+
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if f.upsun(w, r) { // upsun.go; static data, no lock needed
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	tok, ok := f.tokens[r.Header.Get("Fastly-Key")]

@@ -6,6 +6,7 @@ build/darwin/
 /fastman
 accounts.json
 tokens.json
+upsun.json
 audit.log
 *.tmp
 frontend/wailsjs/
