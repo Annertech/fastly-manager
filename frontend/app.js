@@ -64,6 +64,8 @@ const S = {
   cache: {},        // version number -> snippet list (locked versions only)
   dyn: {},          // dynamic snippet id -> live content
   changesBase: null, changesMode: 'snippets',
+  changesWhere: 'service', // 'service': another version of this service; 'other': a version of another account/service (port.js)
+  cmp: null,
   editor: null,     // current editor controller
 };
 
@@ -385,7 +387,9 @@ function diffView(aText, bText, ctx = 3) {
   return box;
 }
 
-function compareSnippets(base, target) {
+// compareSnippets lists added, removed and modified snippets. With dyn, the
+// content of dynamic snippets is compared too (callers load it first).
+function compareSnippets(base, target, dyn = false) {
   const bm = new Map(base.map((s) => [s.name, s]));
   const tm = new Map(target.map((s) => [s.name, s]));
   const changes = [];
@@ -397,12 +401,12 @@ function compareSnippets(base, target) {
     if (b.type !== t.type) meta.push(`type ${b.type} → ${t.type}`);
     if (String(b.priority) !== String(t.priority)) meta.push(`priority ${b.priority} → ${t.priority}`);
     if (isDyn(b) !== isDyn(t)) meta.push(isDyn(t) ? 'now dynamic' : 'no longer dynamic');
-    const contentChanged = !isDyn(t) && (b.content ?? '') !== (t.content ?? '');
+    const contentChanged = (dyn || !isDyn(t)) && (b.content ?? '') !== (t.content ?? '');
     if (meta.length || contentChanged) changes.push({ kind: 'modified', name: t.name, b, t, meta, contentChanged });
     else unchanged++;
   }
   for (const b of sortSnippets(base)) if (!tm.has(b.name)) changes.push({ kind: 'removed', name: b.name, b, t: null });
-  return { changes, unchanged };
+  return { changes, unchanged, dyn };
 }
 
 function changesView(cmp, baseLabel, targetLabel) {
@@ -428,7 +432,7 @@ function changesView(cmp, baseLabel, targetLabel) {
         h('span', { class: 'badge' }, s.type), h('span', { class: 'meta' }, 'priority ' + s.priority),
         isDyn(s) && h('span', { class: 'badge warn' }, 'dynamic'),
         c.meta && c.meta.length > 0 && h('span', { class: 'meta' }, '· ' + c.meta.join(', '))));
-    if (isDyn(s)) block.append(h('div', { class: 'sub' }, 'Dynamic snippet: its content is live and shared across versions, so it is not diffed here.'));
+    if (isDyn(s) && !cmp.dyn) block.append(h('div', { class: 'sub' }, 'Dynamic snippet: its content is live and shared across versions, so it is not diffed here.'));
     else if (c.kind !== 'modified' || c.contentChanged) {
       block.append(diffView(c.b ? c.b.content ?? '' : '', c.t ? c.t.content ?? '' : ''));
     }
@@ -1124,8 +1128,14 @@ async function renderChanges() {
       h('option', { value: v.number, selected: v.number === S.changesBase }, `v${v.number}${v.active ? ' (active)' : ''}${v.comment ? ' · ' + v.comment.slice(0, 40) : ''}`)));
   const seg = h('span', { class: 'seg' },
     ['snippets', 'vcl'].map((m) => h('button', { class: S.changesMode === m ? 'on' : '', onclick: () => { S.changesMode = m; renderChanges(); } }, m === 'snippets' ? 'Snippets' : 'Full generated VCL')));
-  box.append(h('div', { class: 'toolbar' }, h('strong', {}, `v${S.v}`), 'compared with', baseSel, seg));
-  if (S.changesBase == null) { box.append(h('p', { class: 'sub' }, 'There is no other version to compare with.')); return; }
+  const where = h('span', { class: 'seg' },
+    [['service', 'This service'], ['other', 'Other environment']].map(([k, l]) => h('button', {
+      class: S.changesWhere === k ? 'on' : '', title: k === 'other' ? 'Compare with a version of another account or service, e.g. production vs staging' : 'Compare with another version of this service',
+      onclick: () => { S.changesWhere = k; store.set('changesWhere', k); renderChanges(); },
+    }, l)));
+  if (S.changesWhere === 'other') { await renderChangesOther(box, where, seg); return; }
+  box.append(h('div', { class: 'toolbar' }, where, h('strong', {}, `v${S.v}`), 'compared with', baseSel, seg));
+  if (S.changesBase == null) { box.append(h('p', { class: 'sub' }, 'There is no other version of this service to compare with. Try "Other environment".')); return; }
 
   const out = h('div', { class: 'spin' }, 'Loading…');
   box.append(out);
@@ -1142,6 +1152,40 @@ async function renderChanges() {
     if (S.v === target && S.changesBase === base) out.replaceWith(view);
   } catch (e) {
     out.replaceWith(h('div', { class: 'banner err' }, e.message));
+  }
+}
+
+// The Changes tab against a version of another account or service (pickers in port.js).
+async function renderChangesOther(box, where, seg) {
+  const rerender = () => { if (S.tab === 'changes' && S.changesWhere === 'other') renderChanges(); };
+  box.append(h('div', { class: 'toolbar' }, where, h('strong', {}, `v${S.v}`), 'compared with', ...cmpPickers(rerender), seg));
+  const c = cmpState();
+  if (c.err) { box.append(h('div', { class: 'banner err' }, c.err)); return; }
+  if (!c.aid || !c.sid || c.v == null) {
+    box.append(h('p', { class: 'sub wrap' }, 'Pick the account, service and version to compare with, for example the active production version while you look at staging.'));
+    return;
+  }
+  const out = h('div', { class: 'spin' }, 'Loading…');
+  box.append(out);
+  const key = [S.aid, S.sid, S.v, c.aid, c.sid, c.v, S.changesMode].join('|');
+  const still = () => key === [S.aid, S.sid, S.v, c.aid, c.sid, c.v, S.changesMode].join('|');
+  const label = cmpLabel();
+  try {
+    let view;
+    if (S.changesMode === 'snippets') {
+      const [b, t] = await Promise.all([portSideData(c.aid, c.sid, c.v, false), portSideData(S.aid, S.sid, S.v, false)]);
+      view = h('div', { style: 'display:flex;flex-direction:column;gap:10px' },
+        h('p', { class: 'sub wrap' }, 'Dynamic snippets are compared by their current live content.'),
+        changesView(compareSnippets(b.snippets, t.snippets, true), label, `v${S.v}`));
+    } else {
+      const [b, t] = await Promise.all([api('GET', portPath(c.aid, c.sid, c.v) + '/vcl'), api('GET', ver(S.v) + '/vcl')]);
+      view = h('div', { style: 'display:flex;flex-direction:column;gap:10px' },
+        h('p', { class: 'sub wrap' }, 'Backends, domains and other per-environment settings show up as differences here.'),
+        diffView(b.content ?? '', t.content ?? ''));
+    }
+    if (still()) out.replaceWith(view);
+  } catch (e) {
+    if (still()) out.replaceWith(h('div', { class: 'banner err' }, e.message));
   }
 }
 
@@ -1724,6 +1768,7 @@ document.addEventListener('keydown', (e) => {
 
 (async function init() {
   S.view = ['traffic', 'purge'].includes(store.get('view')) ? store.get('view') : 'snippets';
+  S.changesWhere = store.get('changesWhere') === 'other' ? 'other' : 'service';
   await guarded(async () => {
     await loadAccounts();
     if (!S.accounts.length) { renderAll(); if (S.canManage) openAccounts(true); return; }

@@ -12,6 +12,116 @@
 const portPath = (aid, sid, v) => `/accounts/${encodeURIComponent(aid)}/services/${encodeURIComponent(sid)}` + (v != null ? `/versions/${v}` : '');
 const portAcct = (aid) => S.accounts.find((a) => a.id === aid);
 
+// portSideData reads one side of a port or comparison: the version's
+// snippets, with the live content of dynamic snippets (it is not part of the
+// version), and optionally its ACL and dictionary containers.
+async function portSideData(aid, sid, v, containers) {
+  const base = portPath(aid, sid, v);
+  const [snippets, acls, dicts] = await Promise.all([
+    api('GET', base + '/snippets'),
+    containers ? api('GET', base + '/acls').catch(() => []) : [],
+    containers ? api('GET', base + '/dictionaries').catch(() => []) : [],
+  ]);
+  await Promise.all(snippets.filter(isDyn).map(async (s) => {
+    try { s.content = (await api('GET', portPath(aid, sid) + '/dynamic-snippets/' + encodeURIComponent(s.id))).content ?? ''; } catch { s.content = null; }
+  }));
+  return { snippets, acls, dicts };
+}
+
+// The account the port dialog and the cross-environment comparison suggest
+// first: the last port target of this service, else another token of the
+// same client.
+function suggestedOther(aid, sid) {
+  try {
+    const r = JSON.parse(store.get(`port:${aid}:${sid}`) || 'null');
+    if (r && portAcct(r.aid)) return r;
+  } catch { /* ignore */ }
+  const me = portAcct(aid);
+  const sib = me && me.client && S.accounts.find((a) => a.id !== me.id && (a.client || '').toLowerCase() === me.client.toLowerCase());
+  return sib ? { aid: sib.id } : null;
+}
+
+// ---------- compare with another environment (Changes tab) ----------
+// S.cmp holds the other side: account, service, version and what was loaded
+// for the pickers. It survives version and service switches, so the same
+// production version stays selected while you look at staging versions.
+function cmpState() {
+  if (!S.cmp) S.cmp = { aid: null, sid: null, v: null, services: [], versions: [], manual: false, err: '', seq: 0 };
+  return S.cmp;
+}
+async function cmpPickAccount(aid, sid, rerender) {
+  const c = cmpState();
+  Object.assign(c, { aid: aid || null, sid: null, v: null, services: [], versions: [], manual: false, err: '' });
+  const seq = ++c.seq;
+  rerender();
+  if (!aid) return;
+  try {
+    const d = await api('GET', `/accounts/${encodeURIComponent(aid)}/services`);
+    if (seq !== c.seq) return;
+    c.services = d.services || [];
+    c.manual = !!d.list_error && !d.restricted;
+  } catch (e) {
+    if (seq !== c.seq) return;
+    c.err = e.message;
+    c.manual = true;
+  }
+  const pick = sid || (c.services.length === 1 ? c.services[0].id : null);
+  if (pick) await cmpPickService(pick, rerender);
+  else rerender();
+}
+async function cmpPickService(sid, rerender) {
+  const c = cmpState();
+  Object.assign(c, { sid: sid || null, v: null, versions: [], err: '' });
+  const seq = ++c.seq;
+  rerender();
+  if (!sid) return;
+  try {
+    const list = await api('GET', portPath(c.aid, sid) + '/versions');
+    if (seq !== c.seq) return;
+    c.versions = [...list].sort((a, b) => b.number - a.number);
+    const act = c.versions.find((x) => x.active);
+    c.v = act ? act.number : c.versions[0] && c.versions[0].number;
+  } catch (e) {
+    if (seq !== c.seq) return;
+    c.err = e.message;
+  }
+  rerender();
+}
+// The pickers for the other side, as toolbar elements.
+function cmpPickers(rerender) {
+  const c = cmpState();
+  if (!c.aid && !c.seq) {
+    const s = suggestedOther(S.aid, S.sid);
+    if (s) { cmpPickAccount(s.aid, s.sid, rerender); return [h('span', { class: 'spin' }, 'Loading…')]; }
+  }
+  const acctSel = h('select', { 'aria-label': 'Compare with account', onchange: () => guarded(() => cmpPickAccount(acctSel.value, null, rerender)) },
+    h('option', { value: '' }, '— account —'));
+  fillAccountOptions(acctSel, S.accounts, c.aid);
+  const out = [acctSel];
+  if (c.aid && c.manual) {
+    const inp = h('input', { type: 'text', placeholder: 'Service ID', spellcheck: false, autocomplete: 'off', value: c.sid || '', size: 24,
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); guarded(() => cmpPickService(inp.value.trim(), rerender)); } } });
+    out.push(inp, h('button', { class: 'small', onclick: () => guarded(() => cmpPickService(inp.value.trim(), rerender)) }, 'Open'));
+  } else if (c.aid) {
+    const svcSel = h('select', { 'aria-label': 'Compare with service', onchange: () => guarded(() => cmpPickService(svcSel.value, rerender)) },
+      h('option', { value: '' }, c.services.length ? '— service —' : '— none listed —'),
+      c.services.map((x) => h('option', { value: x.id, selected: x.id === c.sid }, x.name || x.id)));
+    out.push(svcSel);
+  }
+  if (c.sid && c.versions.length) {
+    const verSel = h('select', { 'aria-label': 'Compare with version', onchange: () => { c.v = Number(verSel.value); rerender(); } },
+      c.versions.map((x) => h('option', { value: x.number, selected: x.number === c.v }, `v${x.number}${x.active ? ' (active)' : !x.locked ? ' (draft)' : ''}${x.comment ? ' · ' + x.comment.slice(0, 30) : ''}`)));
+    out.push(verSel);
+  }
+  return out;
+}
+const cmpLabel = () => {
+  const c = cmpState();
+  const a = portAcct(c.aid);
+  const svcN = (c.services.find((x) => x.id === c.sid) || {}).name || c.sid;
+  return `${a ? a.name : '?'} › ${svcN} v${c.v}`;
+};
+
 // openPort opens the dialog with the current version on one side. snippet
 // preselects that snippet only (from the editor's "Copy to…").
 async function openPort(snippet) {
@@ -22,7 +132,6 @@ async function openPort(snippet) {
     other: { aid: null, sid: null, v: null, services: [], versions: [], svcError: '', manual: false },
     plan: null, planErr: '', loading: false, seq: 0, results: null,
   };
-  const remembered = (() => { try { return JSON.parse(store.get(`port:${here.aid}:${here.sid}`) || 'null'); } catch { return null; } })();
 
   const m = modal('Port between environments', [], [{ label: 'Close' }]);
 
@@ -122,19 +231,7 @@ async function openPort(snippet) {
 
   // ----- the plan: what differs between source and target -----
   const verNum = (v) => (typeof v === 'string' && v.startsWith('clone:') ? Number(v.slice(6)) : v);
-  async function sideData(side) {
-    const base = portPath(side.aid, side.sid, verNum(side.v));
-    const [snippets, acls, dicts] = await Promise.all([
-      api('GET', base + '/snippets'),
-      api('GET', base + '/acls').catch(() => []),
-      api('GET', base + '/dictionaries').catch(() => []),
-    ]);
-    // Dynamic content is live and not in the version: read it for the diff.
-    await Promise.all(snippets.filter(isDyn).map(async (s) => {
-      try { s.content = (await api('GET', portPath(side.aid, side.sid) + '/dynamic-snippets/' + encodeURIComponent(s.id))).content ?? ''; } catch { s.content = null; }
-    }));
-    return { snippets, acls, dicts };
-  }
+  const sideData = (side) => portSideData(side.aid, side.sid, verNum(side.v), true);
   async function loadPlan() {
     st.plan = null; st.planErr = ''; st.results = null;
     if (!st.other.sid || st.other.v == null) { draw(); return; }
@@ -371,11 +468,6 @@ async function openPort(snippet) {
   }
 
   draw();
-  const start = remembered && portAcct(remembered.aid) ? remembered
-    : (() => {
-      const me = portAcct(here.aid);
-      const sib = S.accounts.find((a) => a.id !== me.id && me.client && (a.client || '').toLowerCase() === me.client.toLowerCase());
-      return sib ? { aid: sib.id } : null;
-    })();
+  const start = suggestedOther(here.aid, here.sid);
   if (start) await guarded(() => pickAccount(start.aid, start.sid));
 }

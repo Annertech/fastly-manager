@@ -33,6 +33,7 @@ ACLs and traffic across several Fastly API tokens.
   The editor has line numbers and auto-indent, and <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>S</kbd> saves.
 - **Dynamic snippets**: edit their content live, after an explicit confirmation that names the account and service.
 - **Diffs**: compare a snippet with the active version, or compare any two versions (snippets, or the full generated VCL).
+  **Changes › Other environment** compares the selected version with any version of another account or service, active ones included, e.g. staging v4 against the active production version after both went live. Dynamic snippets are compared by their live content there.
 - **Activation dialog**: names the account and service, validates the version, and lists every snippet change.
   The Activate button stays disabled while validation fails.
 - **Generated VCL**: view it, copy it, or save it to a file.
