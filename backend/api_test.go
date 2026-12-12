@@ -1141,3 +1141,106 @@ func TestClients(t *testing.T) {
 	locked.ServeHTTP(rec, req)
 	must(t, 403, rec.Code, rec.Body.String())
 }
+
+func TestThreats(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	base := "/api/accounts/" + a + "/services/"
+	const scanner = "Mozilla/5.0 (compatible; FooScan/2.1; +http://scan.example)"
+
+	code, body := e.call("GET", base+sidOther+"/threats?window=1h", "")
+	must(t, 200, code, body)
+	var rep threatReport
+	if err := json.Unmarshal([]byte(body), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Total < 120 || rep.Blocked == 0 || rep.PrevTotal == 0 || rep.Workspace["mode"] != "block" || rep.Truncated {
+		t.Fatalf("totals: %+v", rep)
+	}
+	find := func(rows []threatRow, key string) *threatRow {
+		for i := range rows {
+			if rows[i].Key == key {
+				return &rows[i]
+			}
+		}
+		return nil
+	}
+	if r := find(rep.Top["ua"], scanner); r == nil || !r.New || !r.Unusual || r.Count != 120 || r.Blocked != 40 {
+		t.Fatalf("scanner UA: %+v", rep.Top["ua"])
+	}
+	if r := find(rep.Top["path"], "/wp-login.php"); r == nil || !r.New {
+		t.Fatalf("paths: %+v", rep.Top["path"])
+	}
+	if r := find(rep.Top["net"], "192.0.2.0/24"); r == nil || r.Count < 120 {
+		t.Fatalf("nets: %+v", rep.Top["net"])
+	}
+	if r := find(rep.Top["path"], "/search"); r == nil || r.New || r.Unusual {
+		t.Fatalf("steady noise must not be new: %+v", r)
+	}
+	if find(rep.Unusual, scanner) == nil || len(rep.Sample) == 0 || strings.Contains(rep.Sample[0].Path, "?") {
+		t.Fatalf("unusual/sample: %+v %+v", rep.Unusual, rep.Sample)
+	}
+	if len(rep.Timeline) < 60 || rep.Events["status"] != "ok" {
+		t.Fatalf("timeline/events: %d %+v", len(rep.Timeline), rep.Events)
+	}
+
+	code, body = e.call("GET", base+sidOther+"/threats?window=7d", "")
+	must(t, 400, code, body)
+
+	// No NGWAF on www: answered, not an error, and a workspace may be picked.
+	code, body = e.call("GET", base+sid+"/threats", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"unavailable"`) || !strings.Contains(body, `"can_pick":true`) {
+		t.Fatal(body)
+	}
+	code, body = e.call("GET", base+sid+"/threats/workspaces", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "wsDemo0001") {
+		t.Fatal(body)
+	}
+	code, body = e.call("GET", base+sid+"/threats?window=15m&workspace=wsDemo0001", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "FooScan") {
+		t.Fatal(body)
+	}
+	code, body = e.call("GET", base+sid+"/threats?workspace=bad%2Fid", "")
+	must(t, 400, code, body)
+
+	// A service-restricted account may not pick workspaces.
+	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sid + `"]}`)
+	code, body = e.call("GET", "/api/accounts/"+restricted+"/services/"+sid+"/threats?workspace=wsDemo0001", "")
+	must(t, 403, code, body)
+	code, body = e.call("GET", "/api/accounts/"+restricted+"/services/"+sid+"/threats/workspaces", "")
+	must(t, 403, code, body)
+	code, body = e.call("GET", "/api/accounts/"+restricted+"/services/"+sidOther+"/threats", "")
+	must(t, 403, code, body)
+
+	// A service-scoped token cannot read NGWAF: reported, not a failure.
+	stage := e.addAccount(`{"name":"S","token":"tok-stage"}`)
+	code, body = e.call("GET", "/api/accounts/"+stage+"/services/"+sidStage+"/threats", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, "may not read") {
+		t.Fatal(body)
+	}
+
+	// The prompt: masked IPs by default, VCL only on request.
+	prompt := func(svc, q string) string {
+		t.Helper()
+		code, body := e.call("GET", base+svc+"/threats/prompt?window=1h"+q, "")
+		must(t, 200, code, body)
+		var out struct{ Prompt string }
+		_ = json.Unmarshal([]byte(body), &out)
+		if !strings.Contains(out.Prompt, "FooScan/2.1") || !strings.Contains(out.Prompt, "/wp-login.php") {
+			t.Fatalf("prompt: %s", out.Prompt)
+		}
+		return out.Prompt
+	}
+	if p := prompt(sidOther, ""); !strings.Contains(p, `service "api.example.com (demo)"`) || strings.Contains(p, "192.0.2.10 ") || !strings.Contains(p, "192.0.2.0/24") || strings.Contains(p, "```vcl") {
+		t.Fatalf("masked prompt: %s", p)
+	}
+	// www has recv snippets in its active version; its workspace is picked.
+	if p := prompt(sid, "&workspace=wsDemo0001&mask_ips=0&vcl=1"); !strings.Contains(p, "192.0.2.10") || !strings.Contains(p, "```vcl") ||
+		!strings.Contains(p, `snippet "Block bad bots"`) || !strings.Contains(p, "dynamic snippet, content not included") {
+		t.Fatalf("full prompt: %s", p)
+	}
+}

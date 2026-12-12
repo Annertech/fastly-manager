@@ -37,7 +37,7 @@ ACLs and traffic across several Fastly API tokens.
 - **Activation dialog**: names the account and service, validates the version, and lists every snippet change.
   The Activate button stays disabled while validation fails.
 - **Generated VCL**: view it, copy it, or save it to a file.
-- **Traffic page** (top-bar toggle **Snippets | Traffic | Purge**): Fastly's traffic stats for the selected service.
+- **Traffic page** (top-bar toggle **Snippets | Traffic | Purge | Threats**): Fastly's traffic stats for the selected service.
   - Charts of requests, blocked responses (403 and 429), status classes, and cache vs origin load, with markers where versions were activated.
   - **Before and after**: compares the same length of time on each side of an activation, or of any point you click on a chart.
   - **Rules and their status codes**: which status code each rule in the active version returns, and how often Fastly counted it.
@@ -57,6 +57,12 @@ ACLs and traffic across several Fastly API tokens.
     That key exists only once the **Path-prefix surrogate keys** snippet template (type `fetch`) is active; it tags objects with their host and up to four leading directories.
     Objects cached before the snippet was activated are not tagged.
   - **Purge everything**: always hard; you type the service name to confirm.
+- **Threats page**: what Next-Gen WAF recorded on the selected service in the last 15 minutes, 1, 6 or 24 hours, to spot an attack while it happens.
+  - Top User-Agents, paths, IPs, networks (/24, /48), countries, signals and status codes, each compared with the window before it. **Unusual now** lists what is new or at least three times as frequent.
+  - A timeline of tagged and WAF-blocked requests, IPs Next-Gen WAF flagged, and the latest tagged requests. **Auto-refresh** reloads every minute.
+  - Tick rows and **Draft block rules…**: a `vcl_recv` snippet for the User-Agents, paths and countries (open it in the editor when a draft version is selected), and ACL entries for IPs and networks.
+  - **Make LLM prompt…**: a prompt with this window's tables, to paste into ChatGPT, Claude or a local model; it asks for an assessment and a VCL snippet. The app sends it nowhere. IPs are masked to their network unless you untick that; the active version's `recv`/`init` snippets are included only if you tick that.
+  - Needs Next-Gen WAF on the service (or a workspace you pick, e.g. for sites moved from Signal Sciences). Next-Gen WAF keeps only requests it tagged with a signal (attacks, anomalies such as 404s or a missing User-Agent, blocked or rate-limited requests), sampled at high volume, so ordinary scraping with a normal User-Agent does not show up here; the Traffic page's status code charts still do. At most 1000 requests per window are counted.
 - **Security status** on the Traffic page: whether Next-Gen WAF, Bot Management and DDoS Protection are on, and what this token can read of them (see below).
 - **Bot-rule templates**: "Start from template" when creating a snippet in a draft. Templates cover empty or scraper User-Agents, AI crawlers, countries, ASNs, IPs in an ACL, and probes for `.env`/`.git`/WordPress files.
 - An **audit log** of every change is written to `audit.log` in the app's data folder (server mode logs it to stderr).

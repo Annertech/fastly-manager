@@ -2,6 +2,7 @@ package fakefastly
 
 import (
 	"net/http"
+	"sort"
 	"time"
 )
 
@@ -12,6 +13,7 @@ import (
 type workspace struct {
 	ID, Name, Mode string
 	events         []map[string]any
+	traffic        bool // made-up tagged requests (requests.go)
 }
 
 // EnableProduct turns a product on for a service with the given configuration.
@@ -72,12 +74,25 @@ func (f *Fake) security(w http.ResponseWriter, r *http.Request, tok TokenInfo, s
 		}
 		writeJSON(w, 200, map[string]any{"product": map[string]string{"id": product, "object": "product"},
 			"service": map[string]string{"id": sid, "object": "service"}})
-	case "ngwaf": // /ngwaf/v1/workspaces/{id}[/events]
+	case "ngwaf": // /ngwaf/v1/workspaces[/{id}[/events|/requests]]
+		if len(seg) == 3 && seg[2] == "workspaces" {
+			out := []map[string]any{}
+			for _, ws := range f.workspaces {
+				out = append(out, map[string]any{"id": ws.ID, "name": ws.Name, "mode": ws.Mode})
+			}
+			sort.Slice(out, func(i, j int) bool { return out[i]["id"].(string) < out[j]["id"].(string) })
+			writeJSON(w, 200, map[string]any{"data": out, "meta": map[string]any{"total": len(out)}})
+			return true
+		}
 		if len(seg) < 4 || seg[2] != "workspaces" || f.workspaces[seg[3]] == nil {
 			fail(w, 404, "Not found", "workspace not found")
 			return true
 		}
 		ws := f.workspaces[seg[3]]
+		if len(seg) == 5 && seg[4] == "requests" {
+			f.ngwafRequests(w, r, ws)
+			return true
+		}
 		if len(seg) == 5 && seg[4] == "events" {
 			writeJSON(w, 200, map[string]any{"data": ws.events, "meta": map[string]any{"total": len(ws.events)}})
 			return true
@@ -107,6 +122,7 @@ func (f *Fake) seedSecurity(www, api string, t time.Time) {
 	f.AddDDoSEvent(www, map[string]any{"id": "ddosEvt0002", "started_at": t.Add(-26 * time.Hour).UTC().Format(time.RFC3339),
 		"ended_at": t.Add(-25 * time.Hour).UTC().Format(time.RFC3339), "max_rps": 920, "action": "log"})
 	f.EnableProduct(api, "ngwaf", map[string]any{"workspace_id": "wsDemo0001", "traffic_ramp": "100"})
+	defer func() { f.workspaces["wsDemo0001"].traffic = true }()
 	f.AddWorkspace("wsDemo0001", "api.example.com (demo)", "block", []map[string]any{
 		{"id": "ngEvt01", "source": "198.51.100.23", "country": "NL", "action": "flagged", "type": "attack",
 			"reasons": map[string]any{"SQLI": 41}, "request_count": 41, "created_at": t.Add(-3 * time.Hour).UTC().Format(time.RFC3339)},

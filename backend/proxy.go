@@ -33,10 +33,11 @@ type Options struct {
 }
 
 type API struct {
-	store  *Store
-	opts   Options
-	client *http.Client
-	sec    secCache // security status answers, see security.go
+	store   *Store
+	opts    Options
+	client  *http.Client
+	sec     secCache    // security status answers, see security.go
+	threats threatCache // Threats page answers, see threats.go
 }
 
 const defaultAPIURL = "https://api.fastly.com"
@@ -125,6 +126,9 @@ var (
 		{reDictItems, "GET", (*API).listDictItems},
 		{reDictItems, "PATCH", (*API).updateDictItems},
 		{svcRe(`/security`), "GET", (*API).serviceSecurity},
+		{svcRe(`/threats`), "GET", (*API).serviceThreats},
+		{svcRe(`/threats/prompt`), "GET", (*API).threatPrompt},
+		{svcRe(`/threats/workspaces`), "GET", (*API).threatWorkspaces},
 		{svcRe(`/purge`), "GET", (*API).purgeInfo},
 		{svcRe(`/purge`), "POST", (*API).purge},
 		{svcRe(`/purge-all`), "POST", (*API).purgeAll},

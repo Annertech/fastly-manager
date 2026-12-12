@@ -10,6 +10,7 @@
 <script src="dashboard.js" defer></script>
 <script src="purge.js" defer></script>
 <script src="port.js" defer></script>
+<script src="threats.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -19,6 +20,7 @@
     <button type="button" data-view="snippets" class="on" aria-pressed="true">Snippets</button>
     <button type="button" data-view="traffic" aria-pressed="false">Traffic</button>
     <button type="button" data-view="purge" aria-pressed="false">Purge</button>
+    <button type="button" data-view="threats" aria-pressed="false">Threats</button>
   </span>
   <label class="svc"><span>Account</span> <select id="account" aria-label="Account"></select></label>
   <span id="env-badge" class="env-now" hidden></span>
@@ -62,6 +64,7 @@
 </main>
 <main id="dashboard" class="dash" hidden aria-label="Traffic"></main>
 <main id="purge" class="dash" hidden aria-label="Purge"></main>
+<main id="threats" class="dash" hidden aria-label="Threats"></main>
 <dialog id="modal"></dialog>
 <dialog id="ask" class="ask"></dialog>
 <div id="toasts" aria-live="polite"></div>
