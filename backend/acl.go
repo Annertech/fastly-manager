@@ -34,13 +34,22 @@ var aclEntryFields = []string{"id", "ip", "subnet", "negated", "comment", "creat
 // pagedList reads every page of a Fastly list endpoint (?page=&per_page=)
 // and returns the items cut down to fields.
 func (p *API) pagedList(w http.ResponseWriter, tok, path string, fields []string) {
+	out, err := p.fetchPaged(tok, path, fields)
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// fetchPaged is pagedList without the response: it returns the items.
+func (p *API) fetchPaged(tok, path string, fields []string) ([]map[string]json.RawMessage, error) {
 	out := []map[string]json.RawMessage{}
 	for page := 1; page <= aclMaxPages; page++ {
 		var list []map[string]json.RawMessage
 		q := url.Values{"page": {strconv.Itoa(page)}, "per_page": {strconv.Itoa(aclPageSize)}}
 		if err := p.getJSON(tok, path+"?"+q.Encode(), &list); err != nil {
-			writeUpstreamErr(w, err)
-			return
+			return nil, err
 		}
 		for _, e := range list {
 			out = append(out, project(e, fields))
@@ -49,7 +58,7 @@ func (p *API) pagedList(w http.ResponseWriter, tok, path string, fields []string
 			break
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 // batchPatch sends a validated JSON batch to Fastly, writes the audit line

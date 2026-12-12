@@ -21,6 +21,33 @@ const clear = (el) => { el.replaceChildren(); return el; };
 
 const TYPES = ['init', 'recv', 'hash', 'hit', 'miss', 'pass', 'fetch', 'error', 'deliver', 'log', 'none'];
 const COLORS = ['', 'red', 'orange', 'green', 'blue', 'purple'];
+const ENVS = {
+  production: { label: 'Production', short: 'PROD', badge: 'err' },
+  staging: { label: 'Staging', short: 'STAGE', badge: 'warn' },
+  development: { label: 'Development', short: 'DEV', badge: 'info' },
+};
+const envBadge = (a) => a && ENVS[a.env] && h('span', { class: 'badge env ' + ENVS[a.env].badge, title: ENVS[a.env].label + ' environment' }, ENVS[a.env].short);
+const acctLabel = (a) => a.name + (ENVS[a.env] ? ' · ' + ENVS[a.env].label : '') + (a.read_only ? ' (read-only)' : '');
+// Accounts grouped by client, in the order the backend sorted them; "Ungrouped" last.
+function acctGroups(list) {
+  const groups = new Map();
+  for (const a of list) {
+    const k = (a.client || '').toLowerCase();
+    if (!groups.has(k)) groups.set(k, { client: a.client || '', accounts: [] });
+    groups.get(k).accounts.push(a);
+  }
+  const out = [...groups.values()];
+  const loose = out.findIndex((g) => !g.client);
+  if (loose >= 0) out.push(...out.splice(loose, 1));
+  return out;
+}
+// Fills a <select> with accounts, as optgroups per client when any account has one.
+function fillAccountOptions(sel, list, selected) {
+  const groups = acctGroups(list);
+  const opt = (a) => h('option', { value: a.id, selected: a.id === selected }, acctLabel(a));
+  if (groups.length === 1 && !groups[0].client) { sel.append(...list.map(opt)); return; }
+  for (const g of groups) sel.append(h('optgroup', { label: g.client || 'Ungrouped' }, g.accounts.map(opt)));
+}
 const NEW = '\u0000new';
 const isDyn = (s) => String(s.dynamic) === '1' || s.dynamic === true;
 
@@ -456,8 +483,12 @@ function codeViewer(text) {
 function renderAccountSelect() {
   const sel = clear($('#account'));
   if (!S.accounts.length) sel.append(h('option', { value: '' }, '— no accounts —'));
-  for (const a of S.accounts) sel.append(h('option', { value: a.id, selected: a.id === S.aid }, a.name + (a.read_only ? ' (read-only)' : '')));
+  fillAccountOptions(sel, S.accounts, S.aid);
   sel.disabled = !S.accounts.length;
+  const a = acct();
+  const badge = clear($('#env-badge'));
+  badge.hidden = !(a && (ENVS[a.env] || a.client));
+  if (a) badge.append(a.client ? h('span', { class: 'sub' }, a.client) : null, envBadge(a));
 }
 
 // ---------- rendering: versions ----------
@@ -491,6 +522,7 @@ function renderVersionActions() {
     h('button', { class: 'small', onclick: (e) => validateVersion(v.number, e.currentTarget) }, 'Validate'),
     !ro && !v.active && h('button', { class: 'small primary', onclick: () => openActivate(v.number) }, 'Activate…'),
     !ro && h('button', { class: 'small ghost', onclick: (e) => editComment(v, e.currentTarget) }, 'Comment'),
+    S.accounts.length && h('button', { class: 'small ghost', title: 'Copy snippets, ACLs and dictionaries to or from another environment (e.g. staging to production)', onclick: () => guarded(() => openPort(null)) }, 'Port…'),
   ].filter(Boolean));
   if (v.locked && !ro) {
     const d = drafts().filter((x) => x.number !== v.number);
@@ -721,6 +753,7 @@ async function renderEditor() {
     (contentEditable || metaEditable) && saveBtn,
     (contentEditable || metaEditable) && !isNew && revertBtn,
     canCompare && h('button', { onclick: (e) => compareWithActive(s.name, ed.ta.value, e.currentTarget) }, `Diff vs active v${a.number}`),
+    !isNew && h('button', { title: 'Copy this snippet to another environment', onclick: () => guarded(() => openPort(s.name)) }, 'Copy to…'),
     (contentEditable || metaEditable) && h('span', { class: 'sub' }, h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'S'), ' to save'),
     status,
     h('span', { style: 'flex:1' }),
@@ -1172,21 +1205,96 @@ function openAccounts(startWithForm) {
     const body = clear(m.body);
     body.append(h('p', { class: 'sub', style: 'white-space:normal' }, 'Each account is a named Fastly API token. Tokens are stored in ', h('strong', {}, S.vault || '?'), ' and are never displayed again after saving.'));
     if (S.vaultWarning) body.append(h('div', { class: 'banner warn' }, S.vaultWarning));
+    const loose = S.accounts.filter((x) => x.managed && !x.client);
+    if (S.canManage && loose.length) {
+      body.append(h('div', { class: 'banner info' },
+        h('span', { class: 'grow' }, `${loose.length} account${loose.length === 1 ? ' is' : 's are'} not in a client yet. Put the staging and production tokens of one client together to group them in the Account menu and port snippets between them.`),
+        h('button', { class: 'small', onclick: () => showClient(null) }, 'Organize into clients…')));
+    }
     if (!S.accounts.length) body.append(h('p', {}, 'No accounts yet.'));
-    else body.append(h('ul', { class: 'acct-list' }, S.accounts.map((a) => h('li', {},
+    else body.append(h('ul', { class: 'acct-list' }, acctGroups(S.accounts).map((g) => [
+      (g.client || S.accounts.some((x) => x.client)) && h('li', { class: 'acct-group' },
+        h('span', { class: 'grow' }, g.client || 'Ungrouped'),
+        g.client && S.canManage && g.accounts.some((x) => x.managed) && h('button', { class: 'small ghost', onclick: () => showClient(g.client) }, 'Edit client')),
+      g.accounts.map((a) => h('li', {},
       h('span', { class: 'dot ' + (a.color || '') }),
       h('div', { class: 'grow' },
-        h('div', { style: 'font-weight:600' }, a.name),
+        h('div', { style: 'font-weight:600' }, a.name, ' ', envBadge(a)),
         h('div', { class: 'sub' }, `token ${a.token_hint} · `, a.service_ids && a.service_ids.length ? `${a.service_ids.length} service(s)` : 'all services the token can see')),
       a.read_only && h('span', { class: 'badge' }, 'read-only'),
       !a.managed && h('span', { class: 'badge info', title: 'Defined by environment variables' }, 'env'),
       h('button', { class: 'small', onclick: (e) => guarded(async () => { const r = await api('POST', `/accounts/${a.id}/check`); toast(tokenSummary(r)); }, e.currentTarget) }, 'Test'),
       a.managed && S.canManage && h('button', { class: 'small', onclick: () => showForm(a) }, 'Edit'),
-      a.managed && S.canManage && h('button', { class: 'small danger', onclick: (e) => deleteAccount(a, e.currentTarget, showList) }, 'Delete')))));
+      a.managed && S.canManage && h('button', { class: 'small danger', onclick: (e) => deleteAccount(a, e.currentTarget, showList) }, 'Delete')))])));
     m.setButtons([
+      S.canManage && S.accounts.some((x) => x.managed) && { label: '+ New client', onclick: () => showClient(null) },
       S.canManage && { label: '+ Add account', class: 'primary', onclick: () => showForm(null) },
       { label: 'Close' },
     ].filter(Boolean));
+  };
+
+  // A client is the group of tokens that share its name. This form creates
+  // one (or adds to one), edits its members and their environments, renames
+  // it, or dissolves it, in a single backend call.
+  const showClient = (name) => {
+    const isNew = !name;
+    m.head.textContent = isNew ? 'New client' : `Edit client "${name}"`;
+    const clients = [...new Set(S.accounts.map((x) => x.client).filter(Boolean))].sort((x, y) => x.localeCompare(y));
+    const fName = h('input', { type: 'text', value: name || '', placeholder: 'e.g. Acme', spellcheck: false, maxLength: 60, list: 'client-names' });
+    const hint = h('span', { class: 'sub wrap' });
+    const guessEnv = (a) => a.env || (/prod|live/i.test(a.name) ? 'production' : /stag|stage|uat|preprod/i.test(a.name) ? 'staging' : /\bdev|test|local/i.test(a.name) ? 'development' : '');
+    const rows = S.accounts.map((a) => {
+      const member = !isNew && (a.client || '').toLowerCase() === name.toLowerCase();
+      const cb = h('input', { type: 'checkbox', checked: member, disabled: !a.managed, onchange: () => update() });
+      const env = h('select', { disabled: !a.managed, 'aria-label': `Environment of ${a.name}` }, h('option', { value: '' }, '— none —'),
+        Object.entries(ENVS).map(([k, e]) => h('option', { value: k, selected: guessEnv(a) === k }, e.label)));
+      const li = h('li', {}, h('label', { class: 'check grow' }, cb,
+        h('span', {}, h('strong', {}, a.name), ' ', h('span', { class: 'sub' }, a.client ? `in ${a.client}` : 'no client', a.managed ? '' : ' · defined by environment variables'))), env);
+      return { a, cb, env, li };
+    });
+    const update = () => {
+      const n = fName.value.trim();
+      const other = clients.find((c) => c.toLowerCase() === n.toLowerCase() && (isNew || c.toLowerCase() !== name.toLowerCase()));
+      const moving = rows.filter((r) => r.cb.checked && r.a.client && r.a.client.toLowerCase() !== n.toLowerCase() &&
+        (isNew || r.a.client.toLowerCase() !== name.toLowerCase()));
+      hint.textContent = [
+        other ? `"${other}" already exists: the ticked accounts are added to it and its other accounts stay.` : '',
+        moving.length ? `Moves ${moving.map((r) => `"${r.a.name}"`).join(', ')} out of ${[...new Set(moving.map((r) => r.a.client))].join(', ')}.` : '',
+        !isNew && n && n.toLowerCase() !== name.toLowerCase() ? `Renames "${name}" to "${n}".` : '',
+        !isNew ? 'Unticked accounts leave this client.' : '',
+      ].filter(Boolean).join(' ');
+    };
+    fName.addEventListener('input', update);
+    update();
+    clear(m.body).append(h('div', { class: 'form' },
+      h('label', { class: 'f' }, 'Client name', fName, h('datalist', { id: 'client-names' }, clients.map((c) => h('option', { value: c })))),
+      h('div', { class: 'f', style: 'display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:600' }, 'Accounts (tokens) of this client',
+        h('span', { class: 'sub wrap', style: 'font-weight:400' }, 'Tick each token that belongs to this client and set its environment. A client exists as long as at least one token is in it.'),
+        h('ul', { class: 'acct-list client-pick' }, rows.map((r) => r.li))),
+      hint));
+    const save = (body, msg) => async (btn) => guarded(async () => {
+      await api('PUT', '/clients', body);
+      toast(msg);
+      await loadAccounts();
+      setHash();
+      showList();
+    }, btn);
+    m.setButtons([
+      { label: 'Back', onclick: showList },
+      !isNew && { label: 'Dissolve client', class: 'danger', onclick: async (btn) => {
+        if (!(await ask(`Dissolve client "${name}"?\n\nIts accounts stay, they just are no longer grouped. Nothing changes on Fastly.`, { title: 'Dissolve client', ok: 'Dissolve', danger: true }))) return;
+        await save({ from: name, name: '', accounts: [] }, `Dissolved "${name}"`)(btn);
+      } },
+      { label: isNew ? 'Create client' : 'Save', class: 'primary', onclick: async (btn) => {
+        const n = fName.value.trim();
+        const picked = rows.filter((r) => r.cb.checked);
+        if (!n) { toast('Enter a client name.', 'err'); fName.focus(); return; }
+        if (!picked.length) { toast('Tick at least one account: a client is the group of its tokens.', 'err'); return; }
+        await save({ from: isNew ? '' : name, name: n, accounts: picked.map((r) => ({ id: r.a.id, env: r.env.value })) },
+          isNew ? `Client "${n}" now has ${picked.length} account${picked.length === 1 ? '' : 's'}` : `Saved client "${n}"`)(btn);
+      } },
+    ].filter(Boolean));
+    setTimeout(() => fName.focus(), 0);
   };
 
   const showForm = (a) => {
@@ -1197,12 +1305,25 @@ function openAccounts(startWithForm) {
     const fServices = h('textarea', { spellcheck: false, placeholder: 'One service ID per line (optional)' });
     fServices.value = a && a.service_ids ? a.service_ids.join('\n') : '';
     const fRO = h('input', { type: 'checkbox', checked: a ? a.read_only : false });
+    const clients = [...new Set(S.accounts.map((x) => x.client).filter(Boolean))].sort((x, y) => x.localeCompare(y));
+    const fClient = h('input', { type: 'text', value: a ? a.client || '' : '', placeholder: 'e.g. Acme (optional)', spellcheck: false, maxLength: 60, list: 'client-names' });
+    const fEnv = h('select', {}, h('option', { value: '' }, '— none —'),
+      Object.entries(ENVS).map(([k, e]) => h('option', { value: k, selected: a && a.env === k }, e.label)));
+    const suggestName = () => {
+      fName.placeholder = fClient.value.trim() && ENVS[fEnv.value] ? `${fClient.value.trim()} ${ENVS[fEnv.value].label}` : 'e.g. Client2 Stage';
+    };
+    fClient.addEventListener('input', suggestName);
+    fEnv.addEventListener('change', () => {
+      suggestName();
+      if (fEnv.value === 'production' && !color) { color = 'red'; drawSwatches(); }
+    });
     let color = a ? a.color || '' : '';
     const swatches = h('div', { class: 'swatches' });
     const drawSwatches = () => clear(swatches).append(...COLORS.map((c) => h('button', {
       type: 'button', class: 'small' + (c === color ? ' on' : ''), onclick: () => { color = c; drawSwatches(); },
     }, h('span', { class: 'dot ' + c }), c || 'none')));
     drawSwatches();
+    suggestName();
     const checkOut = h('div', { class: 'check-result sub', style: 'white-space:normal' });
     const checkBtn = h('button', { type: 'button', class: 'small' }, 'Check token');
     checkBtn.addEventListener('click', () => guarded(async () => {
@@ -1221,6 +1342,10 @@ function openAccounts(startWithForm) {
     }, checkBtn));
 
     clear(m.body).append(h('div', { class: 'form' },
+      h('div', { class: 'two' },
+        h('label', { class: 'f' }, 'Client', fClient, h('datalist', { id: 'client-names' }, clients.map((c) => h('option', { value: c })))),
+        h('label', { class: 'f' }, 'Environment', fEnv)),
+      h('span', { class: 'sub wrap', style: 'margin-top:-8px' }, 'Tokens of the same client are grouped together, and you can port snippets between their environments (for example staging to production).'),
       h('label', { class: 'f' }, 'Name', fName),
       h('label', { class: 'f' }, 'API token', h('div', { class: 'inline' }, fToken, checkBtn), checkOut),
       h('label', { class: 'f' }, 'Service IDs',
@@ -1232,7 +1357,8 @@ function openAccounts(startWithForm) {
       { label: 'Back', onclick: showList },
       { label: isNew ? 'Add account' : 'Save', class: 'primary', onclick: (btn) => guarded(async () => {
         const body = {
-          name: fName.value.trim(), token: fToken.value.trim(), read_only: fRO.checked, color,
+          name: fName.value.trim() || (fName.placeholder.startsWith('e.g.') ? '' : fName.placeholder),
+          token: fToken.value.trim(), read_only: fRO.checked, color, client: fClient.value.trim(), env: fEnv.value,
           service_ids: fServices.value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean),
         };
         const saved = isNew ? await api('POST', '/accounts', body) : await api('PUT', `/accounts/${a.id}`, body);
@@ -1520,7 +1646,7 @@ async function openActivate(n) {
   const diffBox = h('div', { class: 'spin' }, a ? `Comparing with active v${a.number}…` : '');
   const m = modal(`Activate v${n}?`, [
     h('div', { class: 'banner warn', style: 'flex-direction:column;align-items:flex-start;gap:2px' },
-      h('div', {}, h('span', { class: 'dot ' + (account.color || ''), style: 'margin-right:6px' }), 'Account: ', h('strong', {}, account.name)),
+      h('div', {}, h('span', { class: 'dot ' + (account.color || ''), style: 'margin-right:6px' }), 'Account: ', h('strong', {}, account.name), ' ', envBadge(account)),
       h('div', {}, 'Service: ', h('strong', {}, svcName()), ` (${S.sid})`),
       h('div', {}, a ? `This replaces active v${a.number} on production traffic.` : `This service has no active version yet; v${n} will start serving traffic.`)),
     h('h2', {}, 'Validation'), valBox,

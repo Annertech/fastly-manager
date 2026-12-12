@@ -70,10 +70,18 @@ func main() {
 		log.Fatal(err)
 	}
 	if tok := os.Getenv("FASTLY_API_TOKEN"); tok != "" {
+		env := strings.ToLower(strings.TrimSpace(os.Getenv("FASTLY_ACCOUNT_ENV")))
+		switch env {
+		case "", "production", "staging", "development":
+		default:
+			log.Fatal("FASTLY_ACCOUNT_ENV must be production, staging or development")
+		}
 		store.AddStatic(backend.Account{
 			ID:         "env",
 			Name:       envOr("FASTLY_ACCOUNT_NAME", "Default (env)"),
 			ServiceIDs: splitList(os.Getenv("FASTLY_SERVICE_IDS") + "," + os.Getenv("FASTLY_SERVICE_ID")),
+			Client:     strings.TrimSpace(os.Getenv("FASTLY_ACCOUNT_CLIENT")),
+			Env:        env,
 		}, tok)
 	}
 

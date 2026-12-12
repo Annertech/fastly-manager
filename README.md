@@ -20,6 +20,13 @@ ACLs and traffic across several Fastly API tokens.
   - Tokens live in the **OS keychain**: macOS Keychain, Windows Credential Manager, or Linux Secret Service.
   - "Check token" verifies a token and shows its scope and expiry. If the token is limited to specific services, it fills in those service IDs.
   - Optional per-account **read-only** mode and a **color stripe** (e.g. red = production).
+  - **Clients**: **+ New client** (or **Organize into clients…**, shown while some accounts have no client, e.g. after upgrading from 0.0.3) groups existing tokens into a client and sets each one's environment in one step. **Edit client** renames it, moves tokens in or out, or dissolves it. Accounts and tokens themselves are untouched.
+  - **Client and environment**: tokens of one client (e.g. "Acme Production", "Acme Staging") are grouped in the Account menu, and a PROD / STAGE / DEV badge shows which environment you are in.
+- **Port between environments**: **Port…** (on a version) or **Copy to…** (on a snippet) copies snippets, ACLs and dictionaries from one service version into a draft of another, for example staging to production, or pulls them back the other way.
+  - Pick the other account, service and version (or "new draft cloned from active"). The dialog lists every snippet as new, changed or same, with a diff, plus snippets that exist only in the target (tick to delete them there).
+  - ACLs and dictionaries: the container is created when missing; entries/items can be left alone, added (set) from the source, or mirrored.
+  - Live changes are opt-in: dynamic snippet content in the target is only replaced when you tick it, and entries/items copied into an existing container are live at once (the dialog says so).
+  - Warns when the target is production and when source and target belong to different clients. Backends, domains and settings are never copied. Nothing is activated: validate and activate the draft with the normal flow.
 - **Versions**: active, draft and locked state, comments, and dates. Clone, validate, and activate.
 - **Snippets**: grouped by subroutine (each group collapses) and sorted by priority. Create, edit (name, type, priority, content), and delete them.
   A fuzzy search (<kbd>/</kbd>) finds snippets, ACLs and dictionaries by name, and snippets by content.
@@ -90,12 +97,13 @@ xattr -dr com.apple.quarantine /path/to/fastman.app
 
 The app opens **Add account**. Fill in:
 
-1. **Name**, e.g. `Client2 Stage`.
-2. **API token**. Click **Check token** to verify it.
-3. **Service IDs**. Leave this empty if the token can list services.
+1. **Client** and **Environment**, e.g. `Client2` and Staging (optional, for grouping and porting).
+2. **Name**, e.g. `Client2 Stage`.
+3. **API token**. Click **Check token** to verify it.
+4. **Service IDs**. Leave this empty if the token can list services.
    Upsun-issued tokens usually can't, so enter the service ID.
    "Check token" fills it in when the token itself is limited to specific services.
-4. Optionally **read-only** and a **color**.
+5. Optionally **read-only** and a **color**.
 
 Add more accounts under **Accounts…**, and switch between them with the
 **Account** menu.
@@ -183,6 +191,7 @@ Without Docker: `go run ./cmd/server`.
 |---|---|---|
 | `DATA_DIR` | user config dir (`/data` in Docker) | Where accounts and tokens are stored. |
 | `FASTLY_API_TOKEN`, `FASTLY_ACCOUNT_NAME`, `FASTLY_SERVICE_IDS` (or `FASTLY_SERVICE_ID`) | — | Optional extra account defined by the environment, not editable in the UI. |
+| `FASTLY_ACCOUNT_CLIENT`, `FASTLY_ACCOUNT_ENV` | — | Client group and environment (`production`, `staging`, `development`) of that account. |
 | `READ_ONLY` | off | `1` blocks every change for all accounts. |
 | `DISABLE_ACCOUNT_MANAGEMENT` | off | `1` stops the UI from adding, editing or deleting accounts. |
 | `BASIC_AUTH_USER` / `BASIC_AUTH_PASS` | — | HTTP basic auth in front of the UI. |
@@ -208,6 +217,8 @@ front of it. Anyone who can reach the page can activate configuration.
   - read-only security product status: enablement and configuration of NGWAF, Bot Management and DDoS Protection,
     the NGWAF workspace and its events, and DDoS Protection events
 
+  Porting between environments re-uses only these endpoints, reads the source with the source account's token
+  and writes the target with the target's (both checked for read-only and service restrictions).
   Backends, domains, purging and so on cannot be touched. Stats parameters are validated and rebuilt by the
   backend, and responses are cut down to the fields the UI uses.
 - A service restriction on an account is enforced by the backend, not just
@@ -222,9 +233,10 @@ front of it. Anyone who can reach the page can activate configuration.
 main.go, app.go      desktop entry (Wails); app.go holds the methods bound into the UI
 backend/             API, account store, keychain/file vaults, web-mode middleware,
                      traffic stats (stats.go), ACL entries (acl.go), dictionary items
-                     (dictionaries.go), security product status (security.go)
+                     (dictionaries.go), security product status (security.go),
+                     porting between environments (port.go)
 frontend/            plain HTML/CSS/JS, no build step (dashboard.js = Traffic page,
-                     templates.js = snippet templates)
+                     templates.js = snippet templates, port.js = port dialog)
 cmd/server/          web/Docker entry
 fakefastly/, cmd/fakefastly/   in-memory fake of the Fastly API, for tests and demos
 ```

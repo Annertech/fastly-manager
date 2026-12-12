@@ -128,6 +128,7 @@ var (
 		{svcRe(`/purge`), "GET", (*API).purgeInfo},
 		{svcRe(`/purge`), "POST", (*API).purge},
 		{svcRe(`/purge-all`), "POST", (*API).purgeAll},
+		{svcRe(`/versions/([0-9]{1,9})/port`), "POST", (*API).portVersion},
 	}
 )
 
@@ -186,6 +187,9 @@ func (p *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case path == "/api/accounts" && r.Method == http.MethodPost:
 		p.saveAccount(w, r, "")
+		return
+	case path == "/api/clients" && r.Method == http.MethodPut:
+		p.setClient(w, r)
 		return
 	case path == "/api/token-check" && r.Method == http.MethodPost:
 		if !p.opts.CanManage {
@@ -368,6 +372,30 @@ func (p *API) saveAccount(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	log.Printf("AUDIT account saved id=%s name=%q token_changed=%v", a.ID, a.Name, in.Token != "")
 	writeJSON(w, http.StatusOK, a)
+}
+
+// setClient creates, edits, renames or dissolves a client (see ClientInput).
+func (p *API) setClient(w http.ResponseWriter, r *http.Request) {
+	if !p.opts.CanManage {
+		writeErr(w, http.StatusForbidden, "account management is disabled on this instance")
+		return
+	}
+	var in ClientInput
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<16))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	changed, err := p.store.SetClient(in)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	for _, a := range changed {
+		log.Printf("AUDIT account client set id=%s name=%q client=%q env=%q", a.ID, a.Name, a.Client, a.Env)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"changed": changed})
 }
 
 // checkToken asks Fastly what a token is: its name, scope, service limits and

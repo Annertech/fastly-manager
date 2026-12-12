@@ -879,3 +879,265 @@ func TestPurge(t *testing.T) {
 		t.Fatalf("purge info after activation: %s", body)
 	}
 }
+
+func TestAccountGrouping(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	e.addAccount(`{"name":"Zeta stage","token":"tok","client":"Zeta","env":"staging"}`)
+	e.addAccount(`{"name":"Loose","token":"tok"}`)
+	e.addAccount(`{"name":"Acme stage","token":"tok","client":"  Acme ","env":"staging"}`)
+	e.addAccount(`{"name":"Acme prod","token":"tok","client":"acme","env":"production"}`)
+	code, _ := e.call("POST", "/api/accounts", `{"name":"Bad env","token":"tok","env":"qa"}`)
+	must(t, 400, code, "unknown env")
+	code, _ = e.call("POST", "/api/accounts", `{"name":"Long","token":"tok","client":"`+strings.Repeat("c", 61)+`"}`)
+	must(t, 400, code, "client too long")
+
+	code, body := e.call("GET", "/api/accounts", "")
+	must(t, 200, code, body)
+	var d struct{ Accounts []Account }
+	_ = json.Unmarshal([]byte(body), &d)
+	var order []string
+	for _, a := range d.Accounts {
+		order = append(order, a.Name)
+	}
+	if got := strings.Join(order, ","); got != "Acme prod,Acme stage,Zeta stage,Loose" {
+		t.Fatalf("order: %s", got)
+	}
+	if d.Accounts[1].Client != "Acme" || d.Accounts[1].Env != "staging" {
+		t.Fatalf("client/env not saved: %+v", d.Accounts[1])
+	}
+	reopened, _ := OpenStore(e.dir, NewFileVault(e.dir))
+	if a := reopened.List()[0]; a.Client != "acme" || a.Env != "production" {
+		t.Fatalf("not persisted: %+v", a)
+	}
+}
+
+type portOut struct {
+	Results []portResult
+	Error   string
+}
+
+func (e *env) port(target, svc string, v int, body string) (int, portOut, string) {
+	e.t.Helper()
+	code, out := e.call("POST", "/api/accounts/"+target+"/services/"+svc+"/versions/"+strconv.Itoa(v)+"/port", body)
+	var p portOut
+	_ = json.Unmarshal([]byte(out), &p)
+	return code, p, out
+}
+
+func actions(p portOut) string {
+	var s []string
+	for _, r := range p.Results {
+		s = append(s, r.Kind+":"+r.Name+"="+r.Action)
+	}
+	return strings.Join(s, " ")
+}
+
+func TestPort(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	prod := e.addAccount(`{"name":"Prod","token":"tok","client":"Demo","env":"production"}`)
+	stage := e.addAccount(`{"name":"Stage","token":"tok-stage","client":"Demo","env":"staging"}`)
+	ro := e.addAccount(`{"name":"RO","token":"tok","read_only":true}`)
+	other := e.addAccount(`{"name":"Other","token":"tok","service_ids":["` + sidOther + `"]}`)
+	src := func(acct, svc string, v int) string {
+		return `"source":{"account":"` + acct + `","service":"` + svc + `","version":` + strconv.Itoa(v) + `}`
+	}
+
+	var audit bytes.Buffer
+	log.SetOutput(&audit)
+	defer log.SetOutput(os.Stderr)
+
+	// Stage -> prod draft v3: create, then unchanged on a second run.
+	body := `{` + src(stage, sidStage, 1) + `,"snippets":["Basic auth on stage"]}`
+	code, p, raw := e.port(prod, sid, 3, body)
+	must(t, 200, code, raw)
+	if actions(p) != "snippet:Basic auth on stage=created" || p.Error != "" {
+		t.Fatalf("first port: %s", raw)
+	}
+	code, out := e.call("GET", "/api/accounts/"+prod+"/services/"+sid+"/versions/3/snippets/Basic%20auth%20on%20stage", "")
+	must(t, 200, code, out)
+	if !strings.Contains(out, `"recv"`) || !strings.Contains(out, "Restricted") {
+		t.Fatalf("ported snippet: %s", out)
+	}
+	_, p, raw = e.port(prod, sid, 3, body)
+	if actions(p) != "snippet:Basic auth on stage=unchanged" {
+		t.Fatalf("second port: %s", raw)
+	}
+	if !strings.Contains(audit.String(), "create snippet") || !strings.Contains(audit.String(), "port from Stage/"+sidStage+"/v1") {
+		t.Fatalf("audit: %s", audit.String())
+	}
+
+	// Refusals: active target, read-only target, source service not allowed,
+	// unknown snippet, same version, bad mode, nothing to do.
+	code, _, raw = e.port(prod, sid, 2, body)
+	must(t, 400, code, raw)
+	code, _, raw = e.port(ro, sid, 3, body)
+	must(t, 403, code, raw)
+	code, _, raw = e.port(prod, sid, 3, `{`+src(other, sid, 2)+`,"snippets":["Force TLS"]}`)
+	must(t, 403, code, raw)
+	code, _, raw = e.port(stage, sid, 3, body)
+	must(t, 403, code, raw) // the stage token cannot write the www service: Fastly says no
+	code, _, raw = e.port(prod, sid, 3, `{`+src(prod, sid, 2)+`,"snippets":["Nope"]}`)
+	must(t, 400, code, raw)
+	code, _, raw = e.port(prod, sid, 3, `{`+src(prod, sid, 3)+`,"snippets":["Force TLS"]}`)
+	must(t, 400, code, raw)
+	code, _, raw = e.port(prod, sid, 3, `{`+src(prod, sid, 2)+`,"acls":[{"name":"bad_bot_ips","entries":"all"}]}`)
+	must(t, 400, code, raw)
+	code, _, raw = e.port(prod, sid, 3, `{`+src(prod, sid, 2)+`}`)
+	must(t, 400, code, raw)
+
+	// Prod v2 -> new stage draft: regular + dynamic snippets, delete, ACL with
+	// entries, dictionaries (write-only items are skipped).
+	code, out = e.call("POST", "/api/accounts/"+stage+"/services/"+sidStage+"/versions/1/clone", "")
+	must(t, 200, code, out)
+	code, p, raw = e.port(stage, sidStage, 2, `{`+src(prod, sid, 2)+`,
+		"snippets":["Block bad bots","IP blocklist"],"delete_snippets":["Basic auth on stage"],
+		"acls":[{"name":"bad_bot_ips","entries":"mirror"}],
+		"dictionaries":[{"name":"rate_limits","items":"upsert"},{"name":"origin_secrets","items":"upsert"}]}`)
+	must(t, 200, code, raw)
+	want := "snippet:Block bad bots=created snippet:IP blocklist=created snippet:Basic auth on stage=deleted acl:bad_bot_ips=created dictionary:rate_limits=created dictionary:origin_secrets=created"
+	if actions(p) != want || p.Error != "" {
+		t.Fatalf("full port: %s", raw)
+	}
+	if !strings.Contains(p.Results[5].Detail, "write-only") || !strings.Contains(p.Results[3].Detail, "+3 -0") {
+		t.Fatalf("details: %s", raw)
+	}
+	code, out = e.call("GET", "/api/accounts/"+stage+"/services/"+sidStage+"/versions/2/vcl", "")
+	must(t, 200, code, out)
+	if !strings.Contains(out, "203.0.113.0") || !strings.Contains(out, "badbot") || strings.Contains(out, "Restricted") {
+		t.Fatalf("stage v2 VCL: %s", out)
+	}
+	if strings.Contains(audit.String(), "UserLimit\\\"=\\\"200") || strings.Contains(audit.String(), "\"200\"") {
+		t.Fatal("dictionary values in the audit log")
+	}
+
+	// Dynamic content is live: only changed on request.
+	code, out = e.call("GET", "/api/accounts/"+prod+"/services/"+sid+"/versions/2/snippets", "")
+	must(t, 200, code, out)
+	var snips []struct{ ID, Name string }
+	_ = json.Unmarshal([]byte(out), &snips)
+	dynID := ""
+	for _, s := range snips {
+		if s.Name == "IP blocklist" {
+			dynID = s.ID
+		}
+	}
+	code, out = e.call("PUT", "/api/accounts/"+prod+"/services/"+sid+"/dynamic-snippets/"+dynID, `{"content":"# new live rule"}`)
+	must(t, 200, code, out)
+	dyn := `{` + src(prod, sid, 2) + `,"snippets":["IP blocklist"]`
+	_, p, raw = e.port(stage, sidStage, 2, dyn+`}`)
+	if actions(p) != "snippet:IP blocklist=skipped" {
+		t.Fatalf("dynamic without flag: %s", raw)
+	}
+	_, p, raw = e.port(stage, sidStage, 2, dyn+`,"update_live_dynamic":true}`)
+	if actions(p) != "snippet:IP blocklist=updated" {
+		t.Fatalf("dynamic with flag: %s", raw)
+	}
+
+	// Update a regular snippet and mirror ACL entries into an existing ACL.
+	code, out = e.call("PUT", "/api/accounts/"+prod+"/services/"+sid+"/versions/3/snippets/Block%20bad%20bots", `{"content":"# changed"}`)
+	must(t, 200, code, out)
+	code, out = e.call("PATCH", "/api/accounts/"+prod+"/services/"+sid+"/acls/"+aclID(e, prod)+"/entries", `{"add":[{"value":"192.0.2.9"}]}`)
+	must(t, 200, code, out)
+	_, p, raw = e.port(stage, sidStage, 2, `{`+src(prod, sid, 3)+`,"snippets":["Block bad bots"],"acls":[{"name":"bad_bot_ips","entries":"add"}]}`)
+	if actions(p) != "snippet:Block bad bots=updated acl:bad_bot_ips=updated" || !strings.Contains(p.Results[1].Detail, "+1 -0 (live)") {
+		t.Fatalf("update port: %s", raw)
+	}
+}
+
+func aclID(e *env, acct string) string {
+	e.t.Helper()
+	_, out := e.call("GET", "/api/accounts/"+acct+"/services/"+sid+"/versions/2/acls", "")
+	var list []struct{ ID, Name string }
+	_ = json.Unmarshal([]byte(out), &list)
+	for _, a := range list {
+		if a.Name == "bad_bot_ips" {
+			return a.ID
+		}
+	}
+	e.t.Fatal("no bad_bot_ips ACL")
+	return ""
+}
+
+// Accounts saved by 0.0.3 have no client or env; they can be moved into
+// clients, and clients can be renamed and dissolved.
+func TestClients(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	old := `{"accounts":[{"id":"aaaa1111","name":"Acme live","service_ids":null,"read_only":false,"color":"red","token_hint":"…"},` +
+		`{"id":"bbbb2222","name":"Acme stage","service_ids":null,"read_only":false,"color":"","token_hint":"…"},` +
+		`{"id":"cccc3333","name":"Other","service_ids":null,"read_only":false,"color":"","token_hint":"…"}]}`
+	if err := os.WriteFile(filepath.Join(e.dir, "accounts.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(e.dir, NewFileVault(e.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(store, Options{CanManage: true, APIURL: "http://127.0.0.1:1"})
+	call := func(body string) (int, string) {
+		req := httptest.NewRequest("PUT", "/api/clients", strings.NewReader(body))
+		req.Header.Set(CSRFHeader, "t")
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	clientOf := func(id string) (string, string) {
+		a, _ := store.Get(id)
+		return a.Client, a.Env
+	}
+
+	code, body := call(`{"name":" Acme ","accounts":[{"id":"aaaa1111","env":"production"},{"id":"bbbb2222","env":"staging"}]}`)
+	must(t, 200, code, body)
+	if c, env := clientOf("aaaa1111"); c != "Acme" || env != "production" {
+		t.Fatalf("move: %q %q", c, env)
+	}
+	// Adding to an existing client under another case keeps its spelling and its members.
+	code, body = call(`{"name":"acme","accounts":[{"id":"cccc3333","env":""}]}`)
+	must(t, 200, code, body)
+	if c, _ := clientOf("cccc3333"); c != "Acme" {
+		t.Fatalf("merge spelling: %q", c)
+	}
+	if c, _ := clientOf("aaaa1111"); c != "Acme" {
+		t.Fatal("adding must not remove existing members")
+	}
+	// Edit: rename and drop a member.
+	code, body = call(`{"from":"Acme","name":"Acme Corp","accounts":[{"id":"aaaa1111","env":"production"},{"id":"bbbb2222","env":"staging"}]}`)
+	must(t, 200, code, body)
+	if c, _ := clientOf("bbbb2222"); c != "Acme Corp" {
+		t.Fatalf("rename: %q", c)
+	}
+	if c, _ := clientOf("cccc3333"); c != "" {
+		t.Fatalf("dropped member still in client: %q", c)
+	}
+	// Persisted.
+	reopened, _ := OpenStore(e.dir, NewFileVault(e.dir))
+	if a, _ := reopened.Get("aaaa1111"); a.Client != "Acme Corp" || a.Color != "red" {
+		t.Fatalf("persisted: %+v", a)
+	}
+	// Dissolve.
+	code, body = call(`{"from":"Acme Corp","name":""}`)
+	must(t, 200, code, body)
+	if c, _ := clientOf("aaaa1111"); c != "" {
+		t.Fatalf("dissolve: %q", c)
+	}
+	for _, bad := range []string{
+		`{"name":"","accounts":[{"id":"aaaa1111","env":""}]}`,
+		`{"name":"X","accounts":[{"id":"nope","env":""}]}`,
+		`{"name":"X","accounts":[{"id":"aaaa1111","env":"qa"}]}`,
+		`{"name":"X","accounts":[{"id":"aaaa1111","env":""},{"id":"aaaa1111","env":""}]}`,
+		`{"name":"` + strings.Repeat("x", 61) + `"}`,
+		`{"name":"X","admin":true}`,
+	} {
+		code, body = call(bad)
+		must(t, 400, code, bad+" -> "+body)
+	}
+	store.AddStatic(Account{ID: "env", Name: "Env"}, "tok")
+	code, body = call(`{"name":"X","accounts":[{"id":"env","env":""}]}`)
+	must(t, 400, code, body)
+
+	locked := NewAPI(store, Options{CanManage: false})
+	req := httptest.NewRequest("PUT", "/api/clients", strings.NewReader(`{"name":"X"}`))
+	req.Header.Set(CSRFHeader, "t")
+	rec := httptest.NewRecorder()
+	locked.ServeHTTP(rec, req)
+	must(t, 403, rec.Code, rec.Body.String())
+}
