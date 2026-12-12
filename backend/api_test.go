@@ -739,3 +739,143 @@ func TestDictionaries(t *testing.T) {
 	code, body = g.call("PATCH", "/api/accounts/"+ga+"/services/"+sid+"/dictionaries/"+ids["rate_limits"]+"/items", `{"upsert":[{"key":"BotLimit","value":"1"}]}`)
 	must(t, 403, code, body)
 }
+
+func TestPurge(t *testing.T) {
+	e := setup(t, Options{CanManage: true})
+	a := e.addAccount(`{"name":"A","token":"tok"}`)
+	base := "/api/accounts/" + a + "/services/" + sid
+
+	code, body := e.call("GET", base+"/purge", "")
+	must(t, 200, code, body)
+	var info struct {
+		ActiveVersion int      `json:"active_version"`
+		Domains       []string `json:"domains"`
+		PathKeys      bool     `json:"path_keys"`
+	}
+	_ = json.Unmarshal([]byte(body), &info)
+	if info.ActiveVersion != 2 || len(info.Domains) != 3 || info.PathKeys {
+		t.Fatalf("purge info: %s", body)
+	}
+
+	var audit bytes.Buffer
+	log.SetOutput(&audit)
+	defer log.SetOutput(os.Stderr)
+
+	// Purge all needs the service ID as confirmation.
+	code, body = e.call("POST", base+"/purge-all", `{}`)
+	must(t, 400, code, body)
+	code, body = e.call("POST", base+"/purge-all", `{"confirm":"`+sidOther+`"}`)
+	must(t, 400, code, body)
+	code, body = e.call("POST", base+"/purge-all", `{"confirm":"`+sid+`"}`)
+	must(t, 200, code, body)
+
+	code, body = e.call("POST", base+"/purge", `{"soft":true,"urls":[
+		"https://www.example.com/blog/post?page=2&q=a?b",
+		"example.com",
+		"img.cdn.example.com/logo.png",
+		"WWW.example.com/blog/*",
+		"www.example.com/*",
+		"www.example.com/a/b/c/d/*"],
+		"keys":["node:1","fm-path:www.example.com/blog"]}`)
+	must(t, 200, code, body)
+	var res struct {
+		Results []purgeResult `json:"results"`
+	}
+	_ = json.Unmarshal([]byte(body), &res)
+	if len(res.Results) != 8 {
+		t.Fatalf("results: %s", body)
+	}
+	for _, r := range res.Results {
+		if !r.OK || r.ID == "" {
+			t.Fatalf("result %+v", r)
+		}
+	}
+	got := map[string]bool{}
+	for _, p := range e.fake.Purges() {
+		got[fmt.Sprintf("%s|%s|%s|%v", p.Kind, p.Service, p.Target, p.Soft)] = true
+	}
+	for _, want := range []string{
+		"all|" + sid + "||false",
+		"url||www.example.com/blog/post?page=2&q=a?b|true",
+		"url||example.com/|true",
+		"url||img.cdn.example.com/logo.png|true",
+		"key|" + sid + "|fm-path:www.example.com/blog|true",
+		"key|" + sid + "|fm-path:www.example.com|true",
+		"key|" + sid + "|fm-path:www.example.com/a/b/c/d|true",
+		"key|" + sid + "|node:1|true",
+	} {
+		if !got[want] {
+			t.Fatalf("missing purge %s in %v", want, got)
+		}
+	}
+	if n := len(e.fake.Purges()); n != 8 { // the duplicate blog key is sent once
+		t.Fatalf("want 8 purges, got %d", n)
+	}
+	logged := audit.String()
+	if !strings.Contains(logged, "PURGE ALL") || !strings.Contains(logged, "purge URL (soft)") || !strings.Contains(logged, "purge keys (soft)") {
+		t.Fatalf("audit log: %s", logged)
+	}
+
+	// Nothing is purged when any target is invalid.
+	before := len(e.fake.Purges())
+	for _, bad := range []string{
+		`{"urls":["www.example.com/blog*"]}`,
+		`{"urls":["www.example.com/*/x"]}`,
+		`{"urls":["www.example.com/a/b/c/d/e/*"]}`,
+		`{"urls":["www.example.com/a/*?x=1"]}`,
+		`{"urls":["*.example.com/x"]}`,
+		`{"urls":["ftp://www.example.com/x"]}`,
+		`{"urls":["www.example.com:8080/x"]}`,
+		`{"urls":["www.example.com/a b"]}`,
+		`{"urls":["www.example.com/x#top"]}`,
+		`{"urls":["www.example.com/ok","other.example.org/x"]}`,
+		`{"urls":["deep.img.cdn.example.com/x"]}`,
+		`{"urls":["api.example.com/x"]}`,
+		`{"keys":["two words"]}`,
+		`{"keys":[""]}`,
+		`{"keys":["` + strings.Repeat("k", 1025) + `"]}`,
+		`{"urls":[],"keys":[]}`,
+		`{"urls":["www.example.com/"],"extra":1}`,
+	} {
+		code, body = e.call("POST", base+"/purge", bad)
+		must(t, 400, code, bad[:min(len(bad), 60)]+" "+body)
+	}
+	many := make([]string, 101)
+	for i := range many {
+		many[i] = `"www.example.com/` + strconv.Itoa(i) + `"`
+	}
+	code, body = e.call("POST", base+"/purge", `{"urls":[`+strings.Join(many, ",")+`]}`)
+	must(t, 400, code, body)
+	if len(e.fake.Purges()) != before {
+		t.Fatal("an invalid request purged something")
+	}
+
+	// Read-only and restricted accounts cannot purge.
+	ro := e.addAccount(`{"name":"RO","token":"tok","read_only":true}`)
+	code, body = e.call("GET", "/api/accounts/"+ro+"/services/"+sid+"/purge", "")
+	must(t, 200, code, body)
+	code, body = e.call("POST", "/api/accounts/"+ro+"/services/"+sid+"/purge-all", `{"confirm":"`+sid+`"}`)
+	must(t, 403, code, body)
+	code, body = e.call("POST", "/api/accounts/"+ro+"/services/"+sid+"/purge", `{"keys":["x"]}`)
+	must(t, 403, code, body)
+	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sidOther + `"]}`)
+	code, body = e.call("POST", "/api/accounts/"+restricted+"/services/"+sid+"/purge", `{"keys":["x"]}`)
+	must(t, 403, code, body)
+	g := setup(t, Options{CanManage: true, ReadOnly: true})
+	ga := g.addAccount(`{"name":"A","token":"tok"}`)
+	code, body = g.call("POST", "/api/accounts/"+ga+"/services/"+sid+"/purge-all", `{"confirm":"`+sid+`"}`)
+	must(t, 403, code, body)
+	if len(e.fake.Purges()) != before || len(g.fake.Purges()) != 0 {
+		t.Fatal("a refused request purged something")
+	}
+
+	// The template snippet in the active version turns wildcard support on.
+	e.fake.Clone(sid, 2)
+	e.fake.AddSnippet(sid, 4, "Path-prefix surrogate keys", "fetch", 100, false, `set var.h = "fm-path:" req.http.host;`)
+	e.fake.Activate(sid, 4)
+	code, body = e.call("GET", base+"/purge", "")
+	must(t, 200, code, body)
+	if !strings.Contains(body, `"path_keys":true`) || !strings.Contains(body, "Path-prefix surrogate keys") {
+		t.Fatalf("purge info after activation: %s", body)
+	}
+}

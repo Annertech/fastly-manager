@@ -733,7 +733,7 @@ async function renderEditor() {
 // "Start from template" for a new snippet (templates.js).
 function templatePicker({ fName, fType, fPrio, ta }) {
   let applied = null; // the template last filled in, to tell whether the user changed it
-  const desc = h('span', { class: 'sub wrap' }, 'Bot-blocking starting points. Nothing changes on Fastly until you create the snippet, and it only reaches traffic when you activate the version.');
+  const desc = h('span', { class: 'sub wrap' }, 'Starting points for bot blocking and wildcard purges. Nothing changes on Fastly until you create the snippet, and it only reaches traffic when you activate the version.');
   const sel = h('select', { 'aria-label': 'Start from template' },
     h('option', { value: '' }, 'Blank snippet'), TEMPLATES.map((t, i) => h('option', { value: String(i) }, t.label)));
   sel.addEventListener('change', async () => {
@@ -1141,14 +1141,16 @@ function renderTab() {
   return renderVCL();
 }
 function renderView() {
-  const traffic = S.view === 'traffic';
-  $('.layout').hidden = traffic;
+  const traffic = S.view === 'traffic', purge = S.view === 'purge';
+  $('.layout').hidden = traffic || purge;
   $('#dashboard').hidden = !traffic;
+  $('#purge').hidden = !purge;
   document.querySelectorAll('#view-switch button').forEach((b) => {
     b.classList.toggle('on', b.dataset.view === S.view);
     b.setAttribute('aria-pressed', String(b.dataset.view === S.view));
   });
   if (traffic) renderDashboard();
+  if (purge) renderPurge();
 }
 function renderAll() { renderAccountSelect(); renderVersions(); renderVersionActions(); renderSnippets(); renderTab(); setHash(); renderView(); }
 
@@ -1595,7 +1597,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 (async function init() {
-  S.view = store.get('view') === 'traffic' ? 'traffic' : 'snippets';
+  S.view = ['traffic', 'purge'].includes(store.get('view')) ? store.get('view') : 'snippets';
   await guarded(async () => {
     await loadAccounts();
     if (!S.accounts.length) { renderAll(); if (S.canManage) openAccounts(true); return; }

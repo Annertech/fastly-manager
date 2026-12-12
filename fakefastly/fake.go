@@ -68,13 +68,15 @@ type Fake struct {
 	products   map[string]map[string]map[string]any // service -> product -> configuration
 	workspaces map[string]*workspace
 	ddosEvents []map[string]any
+	domains    map[string][]string // service -> domain names (purge.go)
+	purges     []PurgeRecord
 	seq        int
 }
 
 // New returns an empty fake that accepts token with global scope.
 func New(token string) *Fake {
 	f := &Fake{tokens: map[string]TokenInfo{}, services: map[string]*service{}, dynamic: map[string]string{}, aclEntries: map[string][]*ACLEntry{},
-		dictItems: map[string][]*DictItem{}, products: map[string]map[string]map[string]any{}, workspaces: map[string]*workspace{}}
+		dictItems: map[string][]*DictItem{}, products: map[string]map[string]map[string]any{}, workspaces: map[string]*workspace{}, domains: map[string][]string{}}
 	f.AddToken(token, TokenInfo{Name: "default", Scope: "global"})
 	return f
 }
@@ -255,6 +257,10 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(seg) >= 2 && seg[0] == "purge" && m == "POST" {
+		f.purgeURL(w, r, tok)
+		return
+	}
 	if len(seg) == 1 && seg[0] == "service" && m == "GET" {
 		if f.DenyList || len(tok.Services) > 0 {
 			fail(w, 403, "Unauthorized", "token cannot list services")
@@ -316,6 +322,9 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(rest) == 3 && rest[0] == "dictionary" && rest[2] == "items":
 		f.dictItemsHandler(w, r, seg[1], svc, rest[1])
 		return
+	case len(rest) == 1 && (rest[0] == "purge" || rest[0] == "purge_all") && m == "POST":
+		f.purgeService(w, r, seg[1], rest[0])
+		return
 	}
 
 	if len(rest) < 2 || rest[0] != "version" {
@@ -358,6 +367,8 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"status": "ok", "msg": nil, "errors": []string{}, "warnings": []string{}})
+	case len(rest) == 1 && rest[0] == "domain" && m == "GET":
+		writeJSON(w, 200, f.domainList(seg[1]))
 	case len(rest) == 1 && rest[0] == "generated_vcl" && m == "GET":
 		writeJSON(w, 200, map[string]string{"content": f.generate(v)})
 	case len(rest) >= 1 && rest[0] == "acl":
@@ -562,6 +573,11 @@ func Demo(token string) *Fake {
 	f.ActivateAt(sid3, 1, t.Add(-10*24*time.Hour))
 
 	f.seedSecurity(sid, sid2, t)
+	f.AddDomain(sid, "www.example.com")
+	f.AddDomain(sid, "example.com")
+	f.AddDomain(sid, "*.cdn.example.com")
+	f.AddDomain(sid2, "api.example.com")
+	f.AddDomain(sid3, "stage.client2.example")
 
 	// Extra demo tokens: read-only, and one scoped to a single service (like a service-scoped token).
 	f.AddToken(token+"-readonly", TokenInfo{Name: "read only", Scope: "global:read"})

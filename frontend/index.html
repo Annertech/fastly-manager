@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="app.css">
 <script src="templates.js" defer></script>
 <script src="dashboard.js" defer></script>
+<script src="purge.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -16,6 +17,7 @@
   <span id="view-switch" class="seg" role="group" aria-label="View">
     <button type="button" data-view="snippets" class="on" aria-pressed="true">Snippets</button>
     <button type="button" data-view="traffic" aria-pressed="false">Traffic</button>
+    <button type="button" data-view="purge" aria-pressed="false">Purge</button>
   </span>
   <label class="svc"><span>Account</span> <select id="account" aria-label="Account"></select></label>
   <label class="svc"><span>Service</span> <select id="service" aria-label="Service"></select></label>
@@ -57,6 +59,7 @@
   </section>
 </main>
 <main id="dashboard" class="dash" hidden aria-label="Traffic"></main>
+<main id="purge" class="dash" hidden aria-label="Purge"></main>
 <dialog id="modal"></dialog>
 <dialog id="ask" class="ask"></dialog>
 <div id="toasts" aria-live="polite"></div>
