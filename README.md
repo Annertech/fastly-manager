@@ -29,7 +29,7 @@ ACLs and traffic across several Fastly API tokens.
 - **Activation dialog**: names the account and service, validates the version, and lists every snippet change.
   The Activate button stays disabled while validation fails.
 - **Generated VCL**: view it, copy it, or save it to a file.
-- **Traffic page** (top-bar toggle **Snippets | Traffic**): Fastly's traffic stats for the selected service.
+- **Traffic page** (top-bar toggle **Snippets | Traffic | Purge**): Fastly's traffic stats for the selected service.
   - Charts of requests, blocked responses (403 and 429), status classes, and cache vs origin load, with markers where versions were activated.
   - **Before and after**: compares the same length of time on each side of an activation, or of any point you click on a chart.
   - **Rules and their status codes**: which status code each rule in the active version returns, and how often Fastly counted it.
@@ -42,6 +42,13 @@ ACLs and traffic across several Fastly API tokens.
   - Change values live (e.g. rate limits such as `BotLimit`), add or remove keys, after a confirmation that shows old → new.
     Each key shows which snippets use it. Write-only dictionaries list keys but never values.
   - Create or delete a dictionary in a draft version. The audit log records keys, never values.
+- **Purge page**: purge the selected service's cache, hard or soft, after a confirmation that names the account and service.
+  - **URLs**: one per line, scheme optional. Only hosts that are domains of the active version are accepted.
+  - **Surrogate keys**: e.g. Drupal cache tags such as `node:123`, up to 256 at once.
+  - **Wildcards** like `www.example.com/news/*`: Fastly cannot purge by pattern, so these purge the surrogate key `fm-path:www.example.com/news`.
+    That key exists only once the **Path-prefix surrogate keys** snippet template (type `fetch`) is active; it tags objects with their host and up to four leading directories.
+    Objects cached before the snippet was activated are not tagged.
+  - **Purge everything**: always hard; you type the service name to confirm.
 - **Security status** on the Traffic page: whether Next-Gen WAF, Bot Management and DDoS Protection are on, and what this token can read of them (see below).
 - **Bot-rule templates**: "Start from template" when creating a snippet in a draft. Templates cover empty or scraper User-Agents, AI crawlers, countries, ASNs, IPs in an ACL, and probes for `.env`/`.git`/WordPress files.
 - An **audit log** of every change is written to `audit.log` in the app's data folder (server mode logs it to stderr).

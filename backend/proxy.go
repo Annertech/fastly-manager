@@ -125,6 +125,9 @@ var (
 		{reDictItems, "GET", (*API).listDictItems},
 		{reDictItems, "PATCH", (*API).updateDictItems},
 		{svcRe(`/security`), "GET", (*API).serviceSecurity},
+		{svcRe(`/purge`), "GET", (*API).purgeInfo},
+		{svcRe(`/purge`), "POST", (*API).purge},
+		{svcRe(`/purge-all`), "POST", (*API).purgeAll},
 	}
 )
 
@@ -424,9 +427,17 @@ func (p *API) upstream(tok, method, path, contentType string, body io.Reader) (*
 
 // upstreamURL calls a Fastly host. The token travels only as Fastly-Key.
 func (p *API) upstreamURL(tok, method, fullURL, contentType string, body io.Reader) (*http.Response, error) {
+	return p.upstreamH(tok, method, fullURL, nil, contentType, body)
+}
+
+// upstreamH is upstreamURL with extra request headers (e.g. Fastly-Soft-Purge).
+func (p *API) upstreamH(tok, method, fullURL string, hdr http.Header, contentType string, body io.Reader) (*http.Response, error) {
 	req, err := http.NewRequest(method, fullURL, body)
 	if err != nil {
 		return nil, err
+	}
+	for k, v := range hdr {
+		req.Header[k] = v
 	}
 	req.Header.Set("Fastly-Key", tok)
 	req.Header.Set("Accept", "application/json")

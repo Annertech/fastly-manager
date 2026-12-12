@@ -1,9 +1,11 @@
 'use strict';
 
-// Starting points for bot-blocking snippets, offered when creating a snippet in
-// a draft version. Each one is checked with falco. Most return 403; two use
-// another code Fastly counts on its own (400, 404), so the Traffic page can
-// tell them apart. `{{acl}}` is replaced with an ACL name from the version.
+// Starting points for snippets, offered when creating a snippet in a draft
+// version. Each one is checked with falco. The bot-blocking ones mostly return
+// 403; two use another code Fastly counts on its own (400, 404), so the
+// Traffic page can tell them apart. `{{acl}}` is replaced with an ACL name
+// from the version. "path-keys" is what wildcard purges on the Purge page need;
+// its key format must match PathKeyPrefix in backend/purge.go.
 const TEMPLATES = [
   {
     label: 'Block requests without a User-Agent',
@@ -74,6 +76,41 @@ if (fastly.ff.visits_this_service == 0 && client.ip ~ {{acl}}) {
 # Remove any path your site uses (e.g. wp-login.php on WordPress).
 if (req.url.path ~ "(?i)^/(\\.env|\\.git/|\\.aws/|wp-login\\.php|xmlrpc\\.php|wp-config\\.php|phpmyadmin)") {
   error 404 "Not Found";
+}`,
+  },
+  {
+    id: 'path-keys',
+    label: 'Path-prefix surrogate keys (wildcard purge)',
+    name: 'Path-prefix surrogate keys', type: 'fetch', priority: 10,
+    description: 'Tags cached objects with one key per directory, so the Purge page can purge host/dir/* . Only objects cached after activation are tagged.',
+    content: `# Fastly Manager: path-prefix surrogate keys for wildcard purges.
+# Tags each cached object with its host and each leading directory, up to
+# four levels deep. Purging "www.example.com/blog/*" on the Purge page purges
+# the key "fm-path:www.example.com/blog". Existing Surrogate-Key values
+# (e.g. Drupal cache tags) are kept. Objects cached before this snippet was
+# active have no such keys.
+declare local var.fm_path_host STRING;
+declare local var.fm_path_keys STRING;
+if (beresp.http.Surrogate-Key !~ "(^| )fm-path:") {
+  set var.fm_path_host = "fm-path:" std.tolower(req.http.host);
+  set var.fm_path_keys = var.fm_path_host;
+  if (req.url.path ~ "^(/[^/]+)/") {
+    set var.fm_path_keys = var.fm_path_keys " " var.fm_path_host re.group.1;
+  }
+  if (req.url.path ~ "^(/[^/]+/[^/]+)/") {
+    set var.fm_path_keys = var.fm_path_keys " " var.fm_path_host re.group.1;
+  }
+  if (req.url.path ~ "^(/[^/]+/[^/]+/[^/]+)/") {
+    set var.fm_path_keys = var.fm_path_keys " " var.fm_path_host re.group.1;
+  }
+  if (req.url.path ~ "^(/[^/]+/[^/]+/[^/]+/[^/]+)/") {
+    set var.fm_path_keys = var.fm_path_keys " " var.fm_path_host re.group.1;
+  }
+  if (beresp.http.Surrogate-Key) {
+    set beresp.http.Surrogate-Key = beresp.http.Surrogate-Key " " var.fm_path_keys;
+  } else {
+    set beresp.http.Surrogate-Key = var.fm_path_keys;
+  }
 }`,
   },
 ];
