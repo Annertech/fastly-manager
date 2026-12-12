@@ -21,5 +21,6 @@ func main() {
 	f := fakefastly.Demo(*token)
 	f.DenyList = *denyList
 	log.Printf("fake Fastly API on http://%s (tokens %q, %q, %q)", *addr, *token, *token+"-readonly", *token+"-stage")
+	log.Printf("fake Upsun API on the same address, used only with UPSUN_API_URL and UPSUN_AUTH_URL set to it (API token %q, project %q, environment %q)", f.UpsunToken(), fakefastly.UpsunProject, fakefastly.UpsunEnv)
 	log.Fatal(http.ListenAndServe(*addr, f))
 }

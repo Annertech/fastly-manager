@@ -53,11 +53,16 @@ func main() {
 		log.Fatal(err)
 	}
 	store.Warning = warning
+	if tok := os.Getenv("UPSUN_API_TOKEN"); tok != "" {
+		store.SetUpsunStatic(tok)
+	}
 
 	api := backend.NewAPI(store, backend.Options{
-		APIURL:    os.Getenv("FASTLY_API_URL"), // empty = https://api.fastly.com
-		RTURL:     os.Getenv("FASTLY_RT_URL"),  // empty = https://rt.fastly.com, or FASTLY_API_URL when set
-		CanManage: true,
+		APIURL:       os.Getenv("FASTLY_API_URL"), // empty = https://api.fastly.com
+		RTURL:        os.Getenv("FASTLY_RT_URL"),  // empty = https://rt.fastly.com, or FASTLY_API_URL when set
+		UpsunAPIURL:  os.Getenv("UPSUN_API_URL"),  // empty = https://api.upsun.com
+		UpsunAuthURL: os.Getenv("UPSUN_AUTH_URL"), // empty = https://auth.upsun.com
+		CanManage:    true,
 	})
 	app := NewApp(api)
 

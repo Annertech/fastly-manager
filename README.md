@@ -57,12 +57,13 @@ ACLs and traffic across several Fastly API tokens.
     That key exists only once the **Path-prefix surrogate keys** snippet template (type `fetch`) is active; it tags objects with their host and up to four leading directories.
     Objects cached before the snippet was activated are not tagged.
   - **Purge everything**: always hard; you type the service name to confirm.
-- **Threats page**: what Next-Gen WAF recorded on the selected service in the last 15 minutes, 1, 6 or 24 hours, to spot an attack while it happens.
+- **Threats page**: what Next-Gen WAF (or, for sites on Upsun, Upsun's HTTP metrics) recorded on the selected service in the last 15 minutes, 1, 6 or 24 hours, to spot an attack while it happens.
   - Top User-Agents, paths, IPs, networks (/24, /48), countries, signals and status codes, each compared with the window before it. **Unusual now** lists what is new or at least three times as frequent.
   - A timeline of tagged and WAF-blocked requests, IPs Next-Gen WAF flagged, and the latest tagged requests. **Auto-refresh** reloads every minute.
   - Tick rows and **Draft block rules…**: a `vcl_recv` snippet for the User-Agents, paths and countries (open it in the editor when a draft version is selected), and ACL entries for IPs and networks.
   - **Make LLM prompt…**: a prompt with this window's tables, to paste into ChatGPT, Claude or a local model; it asks for an assessment and a VCL snippet. The app sends it nowhere. IPs are masked to their network unless you untick that; the active version's `recv`/`init` snippets are included only if you tick that.
   - Needs Next-Gen WAF on the service (or a workspace you pick, e.g. for sites moved from Signal Sciences). Next-Gen WAF keeps only requests it tagged with a signal (attacks, anomalies such as 404s or a missing User-Agent, blocked or rate-limited requests), sampled at high volume, so ordinary scraping with a normal User-Agent does not show up here; the Traffic page's status code charts still do. At most 1000 requests per window are counted.
+  - **Upsun** (for services behind Upsun's managed Fastly, whose WAF data sits in Signal Sciences where a Fastly token cannot read it): **Link an Upsun project…** asks once for an Upsun API token (Upsun console, Account settings › API tokens; checked with Upsun and kept with the other tokens, or set `UPSUN_API_TOKEN`) and, per service, the Upsun project ID and environment (empty = the default branch). The page then shows Upsun's top User-Agents, paths, client IPs and networks plus status classes, with a filter by response code (4xx, 404, 403, 429, 5xx). These are all requests that reached the site on Upsun, not only attacks: cache hits and requests Fastly blocked are not counted, each list holds at most 300 entries, there is no per-request data, and Upsun keeps the metrics for about 24 hours (so a 24-hour window has nothing to compare with). A service with both sources gets a **Next-Gen WAF | Upsun** switch. Linking needs account management rights.
 - **Security status** on the Traffic page: whether Next-Gen WAF, Bot Management and DDoS Protection are on, and what this token can read of them (see below).
 - **Bot-rule templates**: "Start from template" when creating a snippet in a draft. Templates cover empty or scraper User-Agents, AI crawlers, countries, ASNs, IPs in an ACL, and probes for `.env`/`.git`/WordPress files.
 - An **audit log** of every change is written to `audit.log` in the app's data folder (server mode logs it to stderr).
@@ -206,6 +207,8 @@ Without Docker: `go run ./cmd/server`.
 | `INSECURE_NO_AUTH` | off | `1` allows a non-loopback `LISTEN` without basic auth. docker-compose sets it because the port is published on `127.0.0.1` only. |
 | `FASTLY_API_URL` | `https://api.fastly.com` | Fastly API base URL (used with the fake Fastly for development). |
 | `FASTLY_RT_URL` | `https://rt.fastly.com`, or `FASTLY_API_URL` when that is set | Fastly real-time stats base URL. |
+| `UPSUN_API_TOKEN` | — | Upsun API token for the Threats page's Upsun source, instead of entering it in the UI. |
+| `UPSUN_API_URL`, `UPSUN_AUTH_URL` | `https://api.upsun.com`, `https://auth.upsun.com` | Upsun API and token-exchange base URLs. Not tied to `FASTLY_API_URL`; point both at the fake (e.g. `http://127.0.0.1:8099`) to use its demo project. |
 | `ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Accepted `Host` values (DNS-rebinding protection); `*` disables the check. |
 
 If you expose the web mode beyond localhost, set basic auth and put TLS in

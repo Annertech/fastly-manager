@@ -30,14 +30,18 @@ type Options struct {
 	RTURL     string // real-time stats; default https://rt.fastly.com, or APIURL when that is customised (the fake serves both)
 	ReadOnly  bool   // global: block every write
 	CanManage bool   // allow creating/editing/deleting accounts from the UI
+
+	UpsunAPIURL  string // default https://api.upsun.com (set both to the fake's URL to use its demo project)
+	UpsunAuthURL string // default https://auth.upsun.com
 }
 
 type API struct {
-	store   *Store
-	opts    Options
-	client  *http.Client
-	sec     secCache    // security status answers, see security.go
-	threats threatCache // Threats page answers, see threats.go
+	store     *Store
+	opts      Options
+	client    *http.Client
+	sec       secCache    // security status answers, see security.go
+	threats   threatCache // Threats page answers, see threats.go
+	upsunAuth upsunAuth   // Upsun bearer token and entrypoint cache, see upsun.go
 }
 
 const defaultAPIURL = "https://api.fastly.com"
@@ -54,6 +58,16 @@ func NewAPI(store *Store, opts Options) *API {
 		}
 	}
 	opts.RTURL = strings.TrimRight(opts.RTURL, "/")
+	// Upsun never follows a custom APIURL: a real Upsun token typed into a
+	// dev setup against the fake Fastly must still reach the real Upsun.
+	if opts.UpsunAPIURL == "" {
+		opts.UpsunAPIURL = "https://api.upsun.com"
+	}
+	if opts.UpsunAuthURL == "" {
+		opts.UpsunAuthURL = "https://auth.upsun.com"
+	}
+	opts.UpsunAPIURL = strings.TrimRight(opts.UpsunAPIURL, "/")
+	opts.UpsunAuthURL = strings.TrimRight(opts.UpsunAuthURL, "/")
 	return &API{store: store, opts: opts, client: &http.Client{Timeout: 60 * time.Second}}
 }
 
@@ -108,6 +122,7 @@ type svcRoute struct {
 	re     *regexp.Regexp
 	method string
 	h      func(p *API, w http.ResponseWriter, r *http.Request, c svcCtx, m []string)
+	appCfg bool // changes app settings, not Fastly: gated by CanManage, allowed on read-only accounts
 }
 
 func svcRe(tail string) *regexp.Regexp {
@@ -118,21 +133,23 @@ var (
 	reACLEntries = svcRe(`/acls/([A-Za-z0-9]{1,64})/entries`)
 	reDictItems  = svcRe(`/dictionaries/([A-Za-z0-9]{1,64})/items`)
 	svcRoutes    = []svcRoute{
-		{svcRe(`/stats`), "GET", (*API).serviceStats},
-		{svcRe(`/realtime/(h|[0-9]{1,12})`), "GET", (*API).serviceRealtime},
-		{svcRe(`/activations`), "GET", (*API).serviceActivations},
-		{reACLEntries, "GET", (*API).listACLEntries},
-		{reACLEntries, "PATCH", (*API).updateACLEntries},
-		{reDictItems, "GET", (*API).listDictItems},
-		{reDictItems, "PATCH", (*API).updateDictItems},
-		{svcRe(`/security`), "GET", (*API).serviceSecurity},
-		{svcRe(`/threats`), "GET", (*API).serviceThreats},
-		{svcRe(`/threats/prompt`), "GET", (*API).threatPrompt},
-		{svcRe(`/threats/workspaces`), "GET", (*API).threatWorkspaces},
-		{svcRe(`/purge`), "GET", (*API).purgeInfo},
-		{svcRe(`/purge`), "POST", (*API).purge},
-		{svcRe(`/purge-all`), "POST", (*API).purgeAll},
-		{svcRe(`/versions/([0-9]{1,9})/port`), "POST", (*API).portVersion},
+		{svcRe(`/stats`), "GET", (*API).serviceStats, false},
+		{svcRe(`/realtime/(h|[0-9]{1,12})`), "GET", (*API).serviceRealtime, false},
+		{svcRe(`/activations`), "GET", (*API).serviceActivations, false},
+		{reACLEntries, "GET", (*API).listACLEntries, false},
+		{reACLEntries, "PATCH", (*API).updateACLEntries, false},
+		{reDictItems, "GET", (*API).listDictItems, false},
+		{reDictItems, "PATCH", (*API).updateDictItems, false},
+		{svcRe(`/security`), "GET", (*API).serviceSecurity, false},
+		{svcRe(`/threats`), "GET", (*API).serviceThreats, false},
+		{svcRe(`/threats/prompt`), "GET", (*API).threatPrompt, false},
+		{svcRe(`/threats/workspaces`), "GET", (*API).threatWorkspaces, false},
+		{svcRe(`/upsun`), "GET", (*API).serviceUpsun, false},
+		{svcRe(`/upsun`), "PUT", (*API).linkUpsun, true},
+		{svcRe(`/purge`), "GET", (*API).purgeInfo, false},
+		{svcRe(`/purge`), "POST", (*API).purge, false},
+		{svcRe(`/purge-all`), "POST", (*API).purgeAll, false},
+		{svcRe(`/versions/([0-9]{1,9})/port`), "POST", (*API).portVersion, false},
 	}
 )
 
@@ -191,6 +208,9 @@ func (p *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case path == "/api/accounts" && r.Method == http.MethodPost:
 		p.saveAccount(w, r, "")
+		return
+	case path == "/api/upsun" && (r.Method == http.MethodGet || r.Method == http.MethodPut):
+		p.upsunToken(w, r)
 		return
 	case path == "/api/clients" && r.Method == http.MethodPut:
 		p.setClient(w, r)
@@ -257,7 +277,7 @@ func (p *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if sr.method != r.Method {
 			continue
 		}
-		if c, ok := p.serviceCtx(w, m[1], m[2], r.Method != http.MethodGet); ok {
+		if c, ok := p.serviceCtx(w, m[1], m[2], r.Method != http.MethodGet && !sr.appCfg); ok {
 			sr.h(p, w, r, c, m)
 		}
 		return
