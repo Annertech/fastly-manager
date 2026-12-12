@@ -262,8 +262,13 @@ function dashDraw(state) {
   const body = h('div', { class: 'dash-body' + (state === 'stale' ? ' stale' : '') });
   root.append(body);
   if (D.err) {
+    // Fastly answers this when the token's user has access to some services
+    // only (e.g. tokens issued by Upsun): historical stats need account-wide access.
+    const limited = /no service ids available/i.test(D.err);
     body.append(h('div', { class: 'banner err' }, `Fastly did not return stats for this service: ${D.err}`),
-      h('p', { class: 'sub wrap' }, 'The token may not be allowed to read stats. Real-time data (Live) can still work.'));
+      h('p', { class: 'sub wrap' }, limited
+        ? 'Fastly refuses historical stats to tokens whose user can see only some services (as with tokens issued by Upsun), although the same token can read and edit the service. Real-time data (Live) may still work. A token from a user with account-wide read access (or the Upsun Fastly dashboard) is needed for the charts.'
+        : 'The token may not be allowed to read stats. Real-time data (Live) can still work.'));
     return;
   }
   const g = D.grid;

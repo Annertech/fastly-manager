@@ -157,14 +157,29 @@ func (p *API) threatSetup(w http.ResponseWriter, r *http.Request, c svcCtx) (str
 			return name, win, ws, true
 		}
 	}
-	msg := "Next-Gen WAF is not enabled on this service, so Fastly keeps no per-request data the app can read."
+	msg, reason := "Next-Gen WAF is not enabled on this service, so Fastly keeps no per-request data the app can read.", "not_enabled"
 	switch ng["status"] {
 	case stNoAccess:
-		msg = "This token may not read Next-Gen WAF settings for this service."
+		msg, reason = "This token may not read Next-Gen WAF settings for this service.", stNoAccess
 	case "enabled":
-		msg = "Next-Gen WAF is enabled, but its configuration names no workspace this token can read."
+		msg, reason = "Next-Gen WAF is enabled, but its configuration names no workspace this token can read.", "no_workspace"
+	case stError:
+		msg, reason = "Could not check Next-Gen WAF on this service.", stError
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"unavailable": msg, "can_pick": !restricted})
+	if m, _ := ng["msg"].(string); m != "" && reason != "not_enabled" {
+		msg += " Fastly said: " + m
+	}
+	// The older edge integration (Signal Sciences, e.g. set up by Upsun) is
+	// not a Fastly product on the service: its requests live in the Signal
+	// Sciences dashboard, unless the site was moved to a Fastly workspace.
+	if ng["status"] != "enabled" {
+		if le := p.legacyEdge(c.tok, c.sid); le["detected"] == true {
+			reason = "legacy_edge"
+			msg = "This service runs Next-Gen WAF through the older edge integration (Signal Sciences, found in active v" +
+				fmt.Sprint(le["version"]) + "). Its requests live in the Signal Sciences dashboard, which a Fastly token cannot read."
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"unavailable": msg, "reason": reason, "can_pick": !restricted})
 	return "", win, "", false
 }
 

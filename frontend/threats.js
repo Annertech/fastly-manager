@@ -123,22 +123,32 @@ function threatsDraw() {
 function threatUnavailable(d) {
   const box = h('div', { class: 'card' },
     h('div', { class: 'banner info' }, h('span', { class: 'grow' }, d.unavailable)),
-    h('p', { class: 'sub wrap' }, 'This page reads the requests Next-Gen WAF records (only requests it tagged with a signal). Without Next-Gen WAF, the Traffic page still shows status code spikes such as 403, 404 and 429.'));
+    h('p', { class: 'sub wrap' }, d.reason === 'legacy_edge'
+      ? 'If the site was moved to the Fastly control panel, its workspace is listed below: pick it. Otherwise ask whoever runs the Signal Sciences account (e.g. Upsun) for access there. The Traffic page still shows status code spikes such as 403, 404 and 429.'
+      : 'This page reads the requests Next-Gen WAF records (only requests it tagged with a signal). Without Next-Gen WAF, the Traffic page still shows status code spikes such as 403, 404 and 429.'));
   const picked = store.get(threatWsKey());
   if (picked) {
     box.append(h('div', { class: 'toolbar' }, h('span', { class: 'sub' }, 'Using workspace ', h('code', {}, picked), ' picked by hand.'),
       h('button', { class: 'small', onclick: () => { store.set(threatWsKey(), ''); renderThreats(false); } }, 'Forget it')));
   }
   if (d.can_pick) {
-    const sel = h('select', { 'aria-label': 'Next-Gen WAF workspace' }, h('option', { value: '' }, T.workspaces ? 'Pick a workspace…' : 'Loading…'),
-      (T.workspaces || []).map((w) => h('option', { value: w.id }, `${w.name || w.id} (${w.mode || '?'})`)));
-    sel.addEventListener('change', () => { if (sel.value) { store.set(threatWsKey(), sel.value); renderThreats(false); } });
-    box.append(h('div', { class: 'toolbar' }, h('span', { class: 'sub wrap' }, 'If this service sends traffic to a workspace the product settings do not name (for example a site moved from Signal Sciences), pick it:'), sel));
+    const list = T.workspaces && T.workspaces.list;
+    if (T.workspaces && T.workspaces.err) {
+      box.append(h('div', { class: 'sub wrap' }, 'Next-Gen WAF workspaces of this token: ' + T.workspaces.err));
+    } else if (list && !list.length) {
+      box.append(h('div', { class: 'sub wrap' }, 'This token sees no Next-Gen WAF workspaces in the Fastly control panel.'));
+    } else {
+      const sel = h('select', { 'aria-label': 'Next-Gen WAF workspace' }, h('option', { value: '' }, list ? 'Pick a workspace…' : 'Loading workspaces…'),
+        (list || []).map((w) => h('option', { value: w.id }, `${w.name || w.id} (${w.mode || '?'})`)));
+      sel.addEventListener('change', () => { if (sel.value) { store.set(threatWsKey(), sel.value); renderThreats(false); } });
+      box.append(h('div', { class: 'toolbar' }, h('span', { class: 'sub wrap' }, 'If this service sends traffic to a workspace the product settings do not name (for example a site moved from Signal Sciences), pick it:'), sel));
+    }
     if (!T.workspaces) {
       api('GET', svc() + '/threats/workspaces').then((r) => {
-        T.workspaces = r.workspaces || [];
-        if (S.view === 'threats' && T.data && T.data.unavailable) threatsDraw();
-      }).catch(() => { T.workspaces = []; });
+        T.workspaces = r.status === 'ok' ? { list: r.workspaces || [] }
+          : { err: r.status === 'no_access' ? 'this token may not list them' + (r.msg ? ` (${r.msg})` : '') + '.' : (r.msg || r.status) };
+      }).catch((e) => { T.workspaces = { err: e.message }; })
+        .finally(() => { if (S.view === 'threats' && T.data && T.data.unavailable) threatsDraw(); });
     }
   }
   return box;

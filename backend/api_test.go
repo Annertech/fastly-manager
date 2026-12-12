@@ -1190,7 +1190,7 @@ func TestThreats(t *testing.T) {
 	// No NGWAF on www: answered, not an error, and a workspace may be picked.
 	code, body = e.call("GET", base+sid+"/threats", "")
 	must(t, 200, code, body)
-	if !strings.Contains(body, `"unavailable"`) || !strings.Contains(body, `"can_pick":true`) {
+	if !strings.Contains(body, `"reason":"legacy_edge"`) || !strings.Contains(body, "Signal Sciences") || !strings.Contains(body, `"can_pick":true`) {
 		t.Fatal(body)
 	}
 	code, body = e.call("GET", base+sid+"/threats/workspaces", "")
