@@ -107,9 +107,10 @@ function threatsDraw() {
   const upsun = ready && d.source === 'upsun';
   const seg = (label, items, curId, pick) => h('span', { class: 'seg', role: 'group', 'aria-label': label },
     items.map(([id, text]) => h('button', { type: 'button', class: id === curId ? 'on' : '', 'aria-pressed': String(id === curId), onclick: () => pick(id) }, text)));
-  const srcSeg = ready && (d.sources || []).length > 1 && seg('Data source', [['ngwaf', 'Next-Gen WAF'], ['upsun', 'Upsun']], d.source,
+  const srcSeg = d && (d.sources || []).length > 1 && seg('Data source', [['ngwaf', 'Next-Gen WAF'], ['upsun', 'Upsun']], d.source,
     (id) => { store.set(threatSrcKey(), id === 'ngwaf' ? '' : id); renderThreats(false); });
-  const codeSeg = upsun && seg('Response codes', THREAT_CODES, threatCodes(), (id) => { store.set('threats-codes', id || null); renderThreats(false); });
+  // Also shown when Upsun failed, so a filter Upsun chokes on can be undone.
+  const codeSeg = d && d.source === 'upsun' && seg('Response codes', THREAT_CODES, threatCodes(), (id) => { store.set('threats-codes', id || null); renderThreats(false); });
   root.append(h('div', { class: 'title-row' },
     h('h1', {}, 'Threats'), h('span', { class: 'sub' }, `${a ? a.name : ''} › ${svcName()}`),
     h('span', { class: 'spacer' }),
@@ -149,6 +150,11 @@ function threatUnavailable(d) {
   if (picked) {
     box.append(h('div', { class: 'toolbar' }, h('span', { class: 'sub' }, 'Using workspace ', h('code', {}, picked), ' picked by hand.'),
       h('button', { class: 'small', onclick: () => { store.set(threatWsKey(), ''); renderThreats(false); } }, 'Forget it')));
+  }
+  if (d.reason === 'upsun_error' && threatCodes()) {
+    const f = (THREAT_CODES.find(([id]) => id === threatCodes()) || [])[1] || threatCodes();
+    box.append(h('div', { class: 'toolbar' }, h('span', { class: 'sub wrap' }, `This failed with the ${f} response code filter. Upsun may not answer that filter: pick All above, or`),
+      h('button', { class: 'small', onclick: () => { store.set('threats-codes', null); renderThreats(false); } }, 'Show all codes')));
   }
   if (d.upsun) box.append(threatUpsunOffer(d));
   if (d.can_pick && d.source !== 'upsun') {

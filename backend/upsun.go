@@ -477,14 +477,15 @@ func (p *API) linkUpsun(w http.ResponseWriter, r *http.Request, c svcCtx, _ []st
 
 // ---------- the Threats report from Upsun ----------
 
-// Status filters the page offers; they map to Upsun's code_slots[]/codes[].
-var upsunCodes = map[string][2]string{
-	"":    {},
-	"4xx": {"code_slots[]", "4XX"},
-	"5xx": {"code_slots[]", "5XX"},
-	"403": {"codes[]", "403"},
-	"404": {"codes[]", "404"},
-	"429": {"codes[]", "429"},
+// Status filters the page offers, sent as codes[] lists. Upsun's code_slots[]
+// (4XX, 5XX) answers 500 on every breakdown, so the classes are spelled out.
+var upsunCodes = map[string][]string{
+	"":    nil,
+	"4xx": {"400", "401", "403", "404", "405", "406", "408", "409", "410", "411", "412", "413", "414", "415", "416", "421", "422", "429", "431", "444", "451", "499"},
+	"5xx": {"500", "501", "502", "503", "504", "505", "507", "508", "520", "521", "522", "523", "524"},
+	"403": {"403"},
+	"404": {"404"},
+	"429": {"429"},
 }
 
 const upsunLimit = 300 // Upsun's maximum list length
@@ -527,8 +528,8 @@ func (p *API) upsunWindow(l UpsunLink, from, to time.Time, codes string) (*upsun
 	base := upsunEnvPath(l) + "/http/breakdown/"
 	q := url.Values{"from": {strconv.FormatInt(from.Unix(), 10)}, "to": {strconv.FormatInt(to.Unix(), 10)},
 		"limit": {strconv.Itoa(upsunLimit)}, "top_hits_count": {"15"}}
-	if f := upsunCodes[codes]; f[0] != "" {
-		q.Set(f[0], f[1])
+	for _, c := range upsunCodes[codes] {
+		q.Add("codes[]", c)
 	}
 	kinds := map[string]string{"path": "urls", "ip": "ips", "ua": "user-agents"}
 	res := map[string]*upsunBreakdown{}

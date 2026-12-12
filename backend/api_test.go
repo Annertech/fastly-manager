@@ -1328,6 +1328,13 @@ func TestUpsun(t *testing.T) {
 	if r := find(rep.Top["status"], "2XX"); r != nil || find(rep.Top["status"], "4XX") == nil {
 		t.Fatalf("404 filter: %+v", rep.Top["status"])
 	}
+	code, body = e.call("GET", base+sid+"/threats?window=1h&codes=4xx", "") // sent as codes[], Upsun answers 500 to code_slots[]
+	must(t, 200, code, body)
+	rep = threatReport{}
+	_ = json.Unmarshal([]byte(body), &rep)
+	if rep.Source != "upsun" || find(rep.Top["status"], "2XX") != nil || find(rep.Top["path"], "/wp-login.php") == nil {
+		t.Fatalf("4xx filter: %s", body)
+	}
 	code, body = e.call("GET", base+sid+"/threats?codes=200", "")
 	must(t, 400, code, body)
 	code, body = e.call("GET", base+sid+"/threats?window=24h", "")

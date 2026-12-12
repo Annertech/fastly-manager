@@ -138,6 +138,10 @@ func (f *Fake) upsunBreakdown(w http.ResponseWriter, r *http.Request, kind strin
 		limit = 200
 	}
 	slots, codes := q["code_slots[]"], q["codes[]"]
+	if len(slots) > 0 { // the real API answers 500 to code_slots[]
+		writeJSON(w, 500, map[string]any{"title": "Internal Server Error", "status": 500})
+		return
+	}
 	keep := func(code int) bool {
 		if len(codes) > 0 {
 			for _, c := range codes {

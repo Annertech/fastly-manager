@@ -257,7 +257,7 @@ func (p *API) serviceThreats(w http.ResponseWriter, r *http.Request, c svcCtx, _
 	}
 	rep, unavailable := p.planReport(c, pl, r.URL.Query().Get("fresh") == "1")
 	if unavailable != "" {
-		writeJSON(w, http.StatusOK, map[string]any{"unavailable": unavailable, "reason": pl.source + "_error", "source": pl.source,
+		writeJSON(w, http.StatusOK, map[string]any{"unavailable": unavailable, "reason": pl.source + "_error", "source": pl.source, "sources": pl.sources,
 			"can_pick": len(c.acct.ServiceIDs) == 0, "upsun": p.upsunInfo(c.sid)})
 		return
 	}
