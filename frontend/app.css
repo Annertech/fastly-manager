@@ -142,6 +142,7 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 dialog .m-wrap { display: flex; flex-direction: column; max-height: calc(100vh - 50px); }
 dialog .m-head { padding: 14px 18px; border-bottom: 1px solid var(--border); font-weight: 700; font-size: 16px; }
 dialog .m-body { padding: 16px 18px; overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+dialog .m-body > * { flex-shrink: 0; }
 dialog .m-foot { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
 dialog ul.errs { margin: 0; padding-left: 18px; font-family: var(--mono); font-size: 12.5px; }
 
