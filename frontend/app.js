@@ -74,6 +74,27 @@ const store = {
   set(k, v) { try { v == null ? localStorage.removeItem('fsui:' + k) : localStorage.setItem('fsui:' + k, v); } catch { /* ignore */ } },
 };
 
+// ---------- Theme ----------
+// 'system' follows the OS (prefers-color-scheme); 'light' / 'dark' force it via data-theme on <html>.
+const THEMES = ['system', 'light', 'dark'];
+function applyTheme(t) {
+  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+  const b = document.getElementById('theme');
+  if (b) b.textContent = 'Theme: ' + (THEMES.includes(t) ? t : 'system');
+}
+function initTheme() {
+  let t = store.get('theme');
+  applyTheme(t);
+  document.getElementById('theme').addEventListener('click', () => {
+    t = THEMES[(THEMES.indexOf(t) + 1) % THEMES.length];
+    store.set('theme', t === 'system' ? null : t);
+    applyTheme(t);
+  });
+}
+// Apply the saved theme at once to avoid a flash of the wrong one.
+applyTheme(store.get('theme'));
+
 // ---------- API ----------
 async function api(method, path, body) {
   const payload = body === undefined ? '' : JSON.stringify(body);
@@ -1750,6 +1771,7 @@ $('#snippet-search').addEventListener('keydown', (e) => {
   else if (e.key === 'ArrowDown') { e.preventDefault(); const first = $('#snippets li.item'); if (first) first.focus(); }
 });
 $('#refresh').addEventListener('click', (e) => guarded(refresh, e.currentTarget));
+initTheme();
 $('#manage-accounts').addEventListener('click', () => openAccounts(false));
 document.querySelectorAll('#view-switch button').forEach((b) => b.addEventListener('click', () => {
   if (S.view === b.dataset.view) return;
