@@ -58,7 +58,7 @@ ACLs and traffic across several Fastly API tokens.
     Objects cached before the snippet was activated are not tagged.
   - **Purge everything**: always hard; you type the service name to confirm.
 - **Security status** on the Traffic page: whether Next-Gen WAF, Bot Management and DDoS Protection are on, and what this token can read of them (see below).
-- **Bot-rule templates**: "Start from template" when creating a snippet in a draft. Templates cover empty or scraper User-Agents, AI crawlers, countries, ASNs, IPs in an ACL, and probes for `.env`/`.git`/WordPress files.
+- **Bot-rule templates**: "Start from template" when creating a snippet in a draft. Templates cover empty or scraper User-Agents, AI crawlers, countries, ASNs, IPs in an ACL, probes for `.env`/`.git`/WordPress files, search facet abuse, and JavaScript challenges by country or path (see [JavaScript challenge templates](#javascript-challenge-templates)).
 - An **audit log** of every change is written to `audit.log` in the app's data folder (server mode logs it to stderr).
 
 ## Install
@@ -158,6 +158,32 @@ Shares are more reliable than raw rates over short windows, because traffic chan
 - The newest minutes can still grow for up to ~15 minutes.
 - Activation times come from Fastly's event log. If a token cannot read the event log, the app uses the version's last-updated time and marks it `≈`. In that case, click the chart where the change starts to compare at that exact point.
 - If a token cannot read stats at all, the page says so. Live (real-time) data may still work.
+
+## JavaScript challenge templates
+
+The challenge templates send a visitor a page that runs a short proof of work in JavaScript (about 4,000 SHA-256 hashes, well under a second). The page then stores a cookie and reloads. The cookie is signed, bound to the client IP and valid for a day. Clients without JavaScript or cookies, which is most scrapers, never get past it; headless browsers can. The page answers 503 with `Retry-After`, so crawlers back off instead of indexing it. Country challenges always let Google and Bing search crawlers through, by their published IP ranges (not by User-Agent). Path challenges let nothing through.
+
+Each challenge comes in two forms.
+
+**Standalone** (type `init`): one snippet holds everything: its own `vcl_recv` and `vcl_error` (Fastly joins built-in subroutines that are defined more than once), the page, the crawler list and a random key filled in when you apply the template.
+
+**Snippets** (type `recv`): the rule only. They need:
+- the **JS challenge page** snippet (type `error`), once per version;
+- the **Google and Bing crawler IPs** snippet (type `init`) for the country challenges;
+- the key `secret` in a private (write-only) edge dictionary `edge_challenge`.
+
+| | Standalone | Snippets |
+|---|---|---|
+| Setup | One snippet, nothing else | Page snippet, crawler snippet, dictionary key |
+| Country and path challenge on the same request | Visitor solves two challenges (own cookie each) | One challenge covers all (shared cookie `fm_js`) |
+| Key | In the snippet text: anyone who can read the service config sees it, porting copies it, changing it needs a new version | In a write-only dictionary: not readable, changed live without a new version |
+| Missing key | Cannot happen | Challenges nothing (fails open) |
+| Page design | Copied into each standalone snippet | Edited in one place |
+| Order | Always runs first, before every `recv` snippet and before custom VCL code above `#FASTLY recv` | Runs where its priority puts it, so a `recv` allowlist with a lower priority can exempt traffic |
+
+There is no runtime cost to standalone: both forms run the same checks (one HMAC and one SHA-256 per challenged request). The cost is in operation: the key sits in the config, a visitor can meet two challenges, and changing the page means editing every standalone snippet. Use standalone for one challenge on a service, or to try it out. Use snippets when a service has several challenges, or on production, where the key belongs in a write-only dictionary.
+
+Do not mix the two forms for the same rule (for example, the standalone and the `recv` country challenge). Of the country variants, use one per version.
 
 ## Security status
 

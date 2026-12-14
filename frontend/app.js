@@ -781,7 +781,8 @@ function templatePicker({ fName, fType, fPrio, ta }) {
       sel.value = '';
       return;
     }
-    const content = t.content.replaceAll('{{acl}}', (S.acls[0] && S.acls[0].name) || 'my_blocklist');
+    const secret = Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const content = t.content.replaceAll('{{acl}}', (S.acls[0] && S.acls[0].name) || 'my_blocklist').replaceAll('{{secret}}', secret);
     if (!fName.value.trim() || (applied && fName.value === applied.name)) fName.value = t.name;
     fType.value = t.type;
     fPrio.value = String(t.priority);
