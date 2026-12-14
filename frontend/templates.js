@@ -11,8 +11,8 @@
 // ---------- JavaScript challenges ----------
 // A challenged request gets a themed page (503 + Retry-After) whose script
 // does a short proof of work (a SHA-256 starting with "000", about 4,000
-// hashes) on a token the edge signed for the client IP, stores
-// "<token>.<nonce>" in a cookie and reloads. The edge moves that cookie into
+// hashes) on a token the edge signed for the client (IP, User-Agent, JA4),
+// stores "<token>.<nonce>" in a cookie and reloads. The edge moves that cookie into
 // a request header, so it never reaches the cache logic or origin, and checks
 // it on every request (HMAC, expiry, proof of work).
 //
@@ -95,15 +95,20 @@ const CHK_PATH = { p: 'fm_path', cookie: 'fm_path', hdr: 'X-FM-Path-Chk', tok: '
 
 const chkIndent = (s, n) => s.split('\n').map((l) => (l ? ' '.repeat(n) + l : l)).join('\n');
 
-// vcl_recv code: `match` sets var.<p>_hit; the rest checks the token.
+// vcl_recv code: `match` sets var.<p>_hit; the rest checks the token. The
+// match comes first so the list people edit is near the top of the snippet.
 function chkRecv(c, match) {
   const v = 'var.' + c.p;
-  return `declare local ${v}_secret STRING;
+  return `declare local ${v}_hit BOOL;
+set ${v}_hit = false;
+${match}
+
+declare local ${v}_secret STRING;
 declare local ${v}_exp STRING;
 declare local ${v}_sig STRING;
 declare local ${v}_nonce STRING;
 declare local ${v}_ip STRING;
-declare local ${v}_hit BOOL;
+declare local ${v}_bind STRING;
 declare local ${v}_ok BOOL;
 
 set ${v}_secret = ${c.secret};
@@ -115,9 +120,6 @@ if (req.http.Cookie:${c.cookie} ~ ".") {
   unset req.http.Cookie:${c.cookie};
 }
 
-set ${v}_hit = false;
-${match}
-
 # Edge POP only: there client.ip is the real client, not a shield.
 if (fastly.ff.visits_this_service == 0
     && ${v}_hit
@@ -126,20 +128,31 @@ if (fastly.ff.visits_this_service == 0
     && req.method != "FASTLYPURGE") {
   set ${v}_ok = false;
   set ${v}_ip = client.ip;
+  # The token is bound to the client IP, the User-Agent and the TLS
+  # fingerprint (JA4), so a cookie solved in a browser fails when replayed
+  # from a script on the same IP. HTTP/3 has a different JA4 than HTTP/1-2
+  # for the same browser, so it binds as "h3": a browser that switches to
+  # HTTP/3 is challenged once more, not in a loop.
+  set ${v}_bind = ${v}_ip + "|" + digest.hash_sha256(req.http.User-Agent);
+  if (fastly_info.is_h3) {
+    set ${v}_bind = ${v}_bind + "|h3";
+  } else {
+    set ${v}_bind = ${v}_bind + "|" + tls.client.ja4;
+  }
   if (req.http.${c.hdr} ~ "^([0-9]{10})[.]([0-9a-f]{64})[.]([0-9]{1,12})$") {
     set ${v}_exp = re.group.1;
     set ${v}_sig = re.group.2;
     set ${v}_nonce = re.group.3;
     if (time.is_after(std.integer2time(std.atoi(${v}_exp)), now)
-        && digest.secure_is_equal(${v}_sig, regsub(digest.hmac_sha256(${v}_secret, ${v}_exp + "|" + ${v}_ip), "^0x", ""))
+        && digest.secure_is_equal(${v}_sig, regsub(digest.hmac_sha256(${v}_secret, ${v}_exp + "|" + ${v}_bind), "^0x", ""))
         && digest.hash_sha256(${v}_exp + "." + ${v}_sig + "." + ${v}_nonce) ~ "^000") {
       set ${v}_ok = true;
     }
   }
   if (!${v}_ok) {
-    # Fresh token, valid for a day, bound to the client IP.
+    # Fresh token, valid for a day, bound as above.
     set ${v}_exp = strftime({"%s"}, time.add(now, 1d));
-    set req.http.${c.tok} = ${v}_exp "." regsub(digest.hmac_sha256(${v}_secret, ${v}_exp + "|" + ${v}_ip), "^0x", "");
+    set req.http.${c.tok} = ${v}_exp "." regsub(digest.hmac_sha256(${v}_secret, ${v}_exp + "|" + ${v}_bind), "^0x", "");
     error ${c.code} "${c.resp}";
   }
 }`;
@@ -222,44 +235,52 @@ body{display:flex;align-items:center;justify-content:center;padding:0 16px;backg
 }`;
 }
 
-// Country match. Standalone uses a table and its own crawler ACL; the recv
-// snippet uses a regex (tables cannot be declared in a snippet) and the
-// crawler ACL snippet.
-function chkGeoMatch(c, skip, standalone) {
-  const v = 'var.' + c.p;
-  const acl = standalone ? 'fm_geo_crawlers' : 'fm_search_crawlers';
-  const country = standalone
-    ? `${skip ? '!' : ''}table.contains(fm_geo_countries, client.geo.country_code)`
-    : `${skip ? '!' : ''}(client.geo.country_code ~ "^(${skip ? 'IE|GB' : 'SG|CN'})$")`;
-  const doc = standalone ? '' : skip
-    ? `# Countries that are NOT challenged: ISO 3166-1 alpha-2 codes between the
-# brackets, separated by "|". Everyone else is, including unknown countries.
+// Country match, the same in both forms: a case-insensitive regex like the
+// Drupal Fastly module's country block, so "gb" and "GB" both work.
+function chkGeoDoc(skip) {
+  return skip
+    ? `# COUNTRY LIST
+# Countries that are NOT challenged: ISO 3166-1 alpha-2 codes between the
+# brackets, separated by "|", any case. Everyone else is challenged,
+# including requests whose country is unknown.
 `
-    : `# Countries that are challenged: ISO 3166-1 alpha-2 codes between the
-# brackets, separated by "|". Everyone else passes.
+    : `# COUNTRY LIST
+# Countries that are challenged: ISO 3166-1 alpha-2 codes between the
+# brackets, separated by "|", any case. Everyone else passes.
 `;
-  return `${doc}# Google and Bing search crawlers always pass, by IP (not by User-Agent).
-if (${country}
-    && !(client.ip ~ ${acl})
+}
+const chkGeoCountry = (skip) => `${skip ? '!' : ''}(client.geo.country_code ~ "(?i)^(${skip ? 'ie|gb' : 'sg|cn'})$")`;
+
+// recv snippet: the country list is the first rule in the snippet.
+function chkGeoMatch(c, skip) {
+  const v = 'var.' + c.p;
+  return `${chkGeoDoc(skip)}if (${chkGeoCountry(skip)}
+    # Google and Bing search crawlers always pass, by IP (not by User-Agent).
+    && !(client.ip ~ fm_search_crawlers)
     && req.url.path != "/robots.txt") {
   set ${v}_hit = true;
 }`;
 }
 
-function chkGeoTable(skip) {
-  return skip
-    ? `# Countries that are NOT challenged (ISO 3166-1 alpha-2). Everyone else is,
-# including requests whose country is unknown.
-table fm_geo_countries {
-  "IE": "skip",
-  "GB": "skip",
-}`
-    : `# Countries that are challenged (ISO 3166-1 alpha-2). Everyone else passes.
-table fm_geo_countries {
-  "SG": "challenge",
-  "CN": "challenge",
-}`;
+// Standalone: the country list goes in a short vcl_recv at the top of the
+// snippet, above the long crawler ACL. It passes its result on in a request
+// header (removed first, so clients cannot set it; removed again after use).
+// Both vcl_recv parts are in this one snippet, so they run in this order.
+const chkGeoPre = (skip) => `sub vcl_recv {
+${chkIndent(`${chkGeoDoc(skip)}unset req.http.X-FM-Geo-Hit;
+if (${chkGeoCountry(skip)}) {
+  set req.http.X-FM-Geo-Hit = "1";
+}`, 2)}
 }
+
+`;
+const chkGeoStandaloneMatch = (c) => `# Google and Bing search crawlers always pass, by IP (not by User-Agent).
+if (req.http.X-FM-Geo-Hit
+    && !(client.ip ~ fm_geo_crawlers)
+    && req.url.path != "/robots.txt") {
+  set var.${c.p}_hit = true;
+}
+unset req.http.X-FM-Geo-Hit;`;
 
 function chkPathMatch(c) {
   const v = 'var.' + c.p;
@@ -291,18 +312,21 @@ if (${v}_path ~ "^/system/files/?$" && req.url.qs != "") {
 
 const CHK_NOTES = `# The site's CSP must not block the inline script on the page (a CSP set in
 # vcl_deliver would). Non-browser clients (apps, API clients, uptime checks)
-# that hit a challenged request are challenged too.`;
+# that hit a challenged request are challenged too.
+`;
 
-function chkStandalone(c, title, head, match) {
+function chkStandalone(c, title, head, match, pre = '') {
   return `# Fastly Manager: ${title} (standalone).
 # Challenged visitors get a page that runs a short JavaScript proof of work,
-# sets the cookie ${c.cookie} (signed with the key below, bound to the client IP,
-# valid for a day) and reloads. Clients without JavaScript or cookies never
-# get past it; headless browsers can. Everything is in this "init" snippet:
-# Fastly joins its vcl_recv and vcl_error with the service's, and runs them
-# first. Changing the key re-challenges everyone once.
+# sets the cookie ${c.cookie} (signed with the key below, bound to the client
+# IP, User-Agent and TLS fingerprint, valid for a day) and reloads. Clients
+# without JavaScript or cookies never get past it; headless browsers can.
+# Everything is in this "init" snippet: Fastly joins its vcl_recv and
+# vcl_error with the service's, and runs them first. Changing the key
+# re-challenges everyone once.
 ${CHK_NOTES}
-${head}
+
+${pre}${head}
 sub vcl_recv {
 ${chkIndent(chkRecv(c, match), 2)}
 }
@@ -323,20 +347,18 @@ ${chkRecv(c, match)}`;
 }
 
 const geoChallengeStandalone = (skip) => chkStandalone(CHK_GEO, skip ? 'JavaScript challenge for all countries except listed' : 'JavaScript challenge for listed countries',
-  `${chkGeoTable(skip)}
-
-# Google and Bing search crawlers: they always pass. Only these IPs; a request
+  `# Google and Bing search crawlers: they always pass. Only these IPs; a request
 # that merely claims to be Googlebot is challenged. Keep in step with
 # googlebot.json and bingbot.json.
 acl fm_geo_crawlers {
 ${CHK_CRAWLERS}
 }
-`, chkGeoMatch(CHK_GEO, skip, true));
+`, chkGeoStandaloneMatch(CHK_GEO), chkGeoPre(skip));
 // Each recv snippet needs its own local variable names (they share vcl_recv).
 const CHK_SHARED_GEO = { ...CHK_SHARED, p: 'fm_chkg' };
 const CHK_SHARED_PATH = { ...CHK_SHARED, p: 'fm_chkp' };
 const geoChallengeSnippet = (skip) => chkSnippet(skip ? 'JavaScript challenge for all countries except listed' : 'JavaScript challenge for listed countries',
-  CHK_SHARED_GEO, chkGeoMatch(CHK_SHARED_GEO, skip, false));
+  CHK_SHARED_GEO, chkGeoMatch(CHK_SHARED_GEO, skip));
 const pathChallengeStandalone = () => chkStandalone(CHK_PATH, 'JavaScript challenge for expensive paths', '', chkPathMatch(CHK_PATH));
 const pathChallengeSnippet = () => chkSnippet('JavaScript challenge for expensive paths', CHK_SHARED_PATH, chkPathMatch(CHK_SHARED_PATH));
 

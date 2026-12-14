@@ -161,7 +161,7 @@ Shares are more reliable than raw rates over short windows, because traffic chan
 
 ## JavaScript challenge templates
 
-The challenge templates send a visitor a page that runs a short proof of work in JavaScript (about 4,000 SHA-256 hashes, well under a second). The page then stores a cookie and reloads. The cookie is signed, bound to the client IP and valid for a day. Clients without JavaScript or cookies, which is most scrapers, never get past it; headless browsers can. The page answers 503 with `Retry-After`, so crawlers back off instead of indexing it. Country challenges always let Google and Bing search crawlers through, by their published IP ranges (not by User-Agent). Path challenges let nothing through.
+The challenge templates send a visitor a page that runs a short proof of work in JavaScript (about 4,000 SHA-256 hashes, well under a second). The page then stores a cookie and reloads. The cookie is signed and valid for a day. It is bound to the client IP, the User-Agent and the TLS fingerprint (JA4), so a cookie solved in a browser does not work when a script replays it from the same IP. A browser that moves to HTTP/3 (different JA4) is challenged once more. Clients without JavaScript or cookies, which is most scrapers, never get past it; headless browsers can. The page answers 503 with `Retry-After`, so crawlers back off instead of indexing it. Country challenges always let Google and Bing search crawlers through, by their published IP ranges (not by User-Agent). Path challenges let nothing through.
 
 Each challenge comes in two forms.
 
