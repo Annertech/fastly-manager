@@ -50,6 +50,7 @@ h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 #account { min-width: 160px; font-weight: 600; }
 .manual { display: flex; gap: 6px; }
 .spacer { flex: 1; }
+#app-version { font-size: 12px; font-family: var(--mono); }
 
 select, input[type=text], input[type=number], input[type=search], input:not([type]) {
   background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; min-height: 30px;

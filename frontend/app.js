@@ -1260,6 +1260,7 @@ async function loadAccounts() {
   S.vault = d.vault || '';
   S.vaultWarning = d.warning || '';
   S.canManage = !!d.can_manage;
+  if (d.version) { const v = $('#app-version'); v.textContent = /^\d/.test(d.version) ? 'v' + d.version : d.version; v.hidden = false; }
   $('#manage-accounts').hidden = !S.canManage && !S.accounts.length;
   renderAccountSelect();
 }

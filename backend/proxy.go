@@ -342,6 +342,7 @@ func (p *API) listAccounts(w http.ResponseWriter) {
 		"vault":      p.store.VaultKind(),
 		"warning":    p.store.Warning,
 		"can_manage": p.opts.CanManage,
+		"version":    version(),
 	})
 }
 

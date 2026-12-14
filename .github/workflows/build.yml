@@ -105,6 +105,7 @@ jobs:
       - name: Build
         run: |
           args=(build -platform "$PLATFORM" -skipbindings -trimpath)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then args+=(-ldflags "-X fastly-snippet-ui/backend.Version=${GITHUB_REF_NAME}"); fi
           if [ -n "$BUILD_TAGS" ]; then args+=(-tags "$BUILD_TAGS"); fi
           wails "${args[@]}"
       - name: Package
@@ -131,7 +132,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: docker build --pull -t fastman .
+      - run: docker build --pull --build-arg "VERSION=${GITHUB_REF_NAME}" -t fastman .
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
