@@ -257,7 +257,9 @@ function chkGeoMatch(c, skip) {
   return `${chkGeoDoc(skip)}if (${chkGeoCountry(skip)}
     # Google and Bing search crawlers always pass, by IP (not by User-Agent).
     && !(client.ip ~ fm_search_crawlers)
-    && req.url.path != "/robots.txt") {
+    # Paths that are never challenged: robots.txt and the health check.
+    && req.url.path != "/robots.txt"
+    && req.url.path != "/health765") {
   set ${v}_hit = true;
 }`;
 }
@@ -277,7 +279,9 @@ if (${chkGeoCountry(skip)}) {
 const chkGeoStandaloneMatch = (c) => `# Google and Bing search crawlers always pass, by IP (not by User-Agent).
 if (req.http.X-FM-Geo-Hit
     && !(client.ip ~ fm_geo_crawlers)
-    && req.url.path != "/robots.txt") {
+    # Paths that are never challenged: robots.txt and the health check.
+    && req.url.path != "/robots.txt"
+    && req.url.path != "/health765") {
   set var.${c.p}_hit = true;
 }
 unset req.http.X-FM-Geo-Hit;`;
