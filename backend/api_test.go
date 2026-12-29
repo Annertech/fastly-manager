@@ -668,8 +668,11 @@ func TestDictionaries(t *testing.T) {
 	if got := items(a, "rate_limits"); got["BotLimit"] == nil || *got["BotLimit"] != "30" {
 		t.Fatalf("rate_limits: %v", got)
 	}
-	if got := items(a, "origin_secrets"); len(got) != 1 || got["shared_key"] != nil {
-		t.Fatal("a write-only dictionary must list keys without values")
+	// Fastly refuses to list a write-only dictionary; its message reaches the UI.
+	woPath := base + "/dictionaries/" + ids["origin_secrets"] + "/items"
+	code, body = e.call("GET", woPath, "")
+	if code != 400 || !strings.Contains(body, "write_only") || strings.Contains(body, "shared_key") {
+		t.Fatalf("write-only list: %d %s", code, body)
 	}
 
 	var audit bytes.Buffer
@@ -683,7 +686,10 @@ func TestDictionaries(t *testing.T) {
 	if got := items(a, "rate_limits"); *got["BotLimit"] != "40" || got["NewKey"] != nil {
 		t.Fatalf("after update: %v", got)
 	}
-	code, body = e.call("PATCH", base+"/dictionaries/"+ids["origin_secrets"]+"/items", `{"upsert":[{"key":"shared_key","value":"TOPSECRETVALUE"}]}`)
+	// It can still be written by key.
+	code, body = e.call("PATCH", woPath, `{"upsert":[{"key":"shared_key","value":"TOPSECRETVALUE"},{"key":"secret","value":"x"}]}`)
+	must(t, 200, code, body)
+	code, body = e.call("PATCH", woPath, `{"delete":["secret"]}`)
 	must(t, 200, code, body)
 	logged := audit.String()
 	if !strings.Contains(logged, "update dictionary items (live)") || !strings.Contains(logged, `"BotLimit"`) ||
@@ -730,6 +736,8 @@ func TestDictionaries(t *testing.T) {
 		t.Fatal("read-only list")
 	}
 	code, body = e.call("PATCH", strings.Replace(itemsPath, a, ro, 1), `{"upsert":[{"key":"BotLimit","value":"1"}]}`)
+	must(t, 403, code, body)
+	code, body = e.call("PATCH", strings.Replace(woPath, a, ro, 1), `{"upsert":[{"key":"secret","value":"1"}]}`)
 	must(t, 403, code, body)
 	restricted := e.addAccount(`{"name":"R","token":"tok","service_ids":["` + sidOther + `"]}`)
 	code, body = e.call("PATCH", strings.Replace(itemsPath, a, restricted, 1), `{"upsert":[{"key":"BotLimit","value":"1"}]}`)
@@ -1041,6 +1049,24 @@ func TestPort(t *testing.T) {
 	_, p, raw = e.port(stage, sidStage, 2, `{`+src(prod, sid, 3)+`,"snippets":["Block bad bots"],"acls":[{"name":"bad_bot_ips","entries":"add"}]}`)
 	if actions(p) != "snippet:Block bad bots=updated acl:bad_bot_ips=updated" || !strings.Contains(p.Results[1].Detail, "+1 -0 (live)") {
 		t.Fatalf("update port: %s", raw)
+	}
+
+	// Into an existing write-only dictionary: Fastly will not list it, so every
+	// source item is sent and mirror says it could not look for extra keys.
+	code, out = e.call("POST", "/api/accounts/"+stage+"/services/"+sidStage+"/versions/2/dictionaries", `{"name":"keys","write_only":true}`)
+	must(t, 200, code, out)
+	code, out = e.call("POST", "/api/accounts/"+prod+"/services/"+sid+"/versions/3/dictionaries", `{"name":"keys"}`)
+	must(t, 200, code, out)
+	var srcDict struct{ ID string }
+	_ = json.Unmarshal([]byte(out), &srcDict)
+	code, out = e.call("PATCH", "/api/accounts/"+prod+"/services/"+sid+"/dictionaries/"+srcDict.ID+"/items", `{"upsert":[{"key":"secret","value":"s1"}]}`)
+	must(t, 200, code, out)
+	for _, mode := range []string{"upsert", "mirror"} {
+		_, p, raw = e.port(stage, sidStage, 2, `{`+src(prod, sid, 3)+`,"dictionaries":[{"name":"keys","items":"`+mode+`"}]}`)
+		if actions(p) != "dictionary:keys=updated" || p.Error != "" || !strings.Contains(p.Results[0].Detail, "items set 1, deleted 0 (live)") ||
+			strings.Contains(p.Results[0].Detail, "write-only") != (mode == "mirror") {
+			t.Fatalf("%s into write-only: %s", mode, raw)
+		}
 	}
 }
 

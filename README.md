@@ -48,7 +48,7 @@ ACLs and traffic across several Fastly API tokens.
   - Create or delete an ACL in a draft version.
 - **Dictionaries (edge dictionaries)**: listed under the ACLs of each version.
   - Change values live (e.g. rate limits such as `BotLimit`), add or remove keys, after a confirmation that shows old → new.
-    Each key shows which snippets use it. Write-only dictionaries list keys but never values.
+    Each key shows which snippets use it. Fastly lists nothing of a write-only dictionary, not even its keys, so those are set or removed by key name (the page suggests the keys that snippets read from it).
   - Create or delete a dictionary in a draft version. The audit log records keys, never values.
 - **Purge page**: purge the selected service's cache, hard or soft, after a confirmation that names the account and service.
   - **URLs**: one per line, scheme optional. Only hosts that are domains of the active version are accepted.

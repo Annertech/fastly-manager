@@ -134,6 +134,10 @@ func (f *Fake) dictItemsHandler(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	switch r.Method {
 	case "GET":
+		if d.WriteOnly { // like Fastly: no listing at all, not even keys
+			fail(w, 400, "Bad request", "Not allowed to read contents of write_only dictionary")
+			return
+		}
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		per, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
 		if page < 1 {
@@ -148,9 +152,7 @@ func (f *Fake) dictItemsHandler(w http.ResponseWriter, r *http.Request, sid stri
 		for _, it := range all[lo:hi] {
 			m := map[string]any{"dictionary_id": it.DictionaryID, "service_id": it.ServiceID, "item_key": it.Key,
 				"created_at": it.CreatedAt, "updated_at": it.UpdatedAt}
-			if !d.WriteOnly {
-				m["item_value"] = it.Value
-			}
+			m["item_value"] = it.Value
 			out = append(out, m)
 		}
 		writeJSON(w, 200, out)

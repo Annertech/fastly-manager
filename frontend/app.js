@@ -997,19 +997,27 @@ async function renderDict(box) {
   const users = snippetsMatching(new RegExp('\\b' + escapeRe(d.name) + '\\b'));
   box.append(h('p', { class: 'sub wrap' }, users.length ? ['Used by ', snippetLinks(users), ` in v${S.v}. Read an item in VCL with `] : `No snippet in v${S.v} mentions it. Read an item in VCL with `,
     h('code', {}, `table.lookup(${d.name}, "key", "default")`), '.'));
-  if (wo) box.append(h('p', { class: 'sub wrap' }, 'Write-only: Fastly never returns the values, so only keys are listed. You can still set a new value or remove a key.'));
-
-  const list = h('div', { class: 'spin' }, 'Loading items…');
-  box.append(list);
-  let items;
-  try { items = await api('GET', dictPath(d)); } catch (e) { list.replaceWith(h('div', { class: 'banner err' }, 'Could not load items: ' + e.message)); return; }
-  if (S.dict !== d.name || !box.isConnected) return;
-  items.sort((x, y) => String(x.item_key).localeCompare(String(y.item_key)));
 
   // Unsaved edits survive re-renders, and count as unsaved changes.
   if (!S.dictDraft || S.dictDraft.dict !== d.name) S.dictDraft = { dict: d.name, edits: {}, newKey: '', newValue: '' };
   const draft = S.dictDraft;
   const syncDirty = () => setDirty(Object.keys(draft.edits).length > 0 || !!draft.newKey.trim());
+
+  // Fastly refuses to list a write-only dictionary (400 "Not allowed to read
+  // contents of write_only dictionary"), so it gets a set/remove-by-key form.
+  if (wo) {
+    renderWriteOnlyDict(box, d, live, draft, syncDirty);
+    if (editable()) box.append(dictActions(d));
+    return;
+  }
+
+  const list = h('div', { class: 'spin' }, 'Loading items…');
+  box.append(list);
+  let items, loadErr = null;
+  try { items = await api('GET', dictPath(d)); } catch (e) { items = []; loadErr = e; }
+  if (S.dict !== d.name || !box.isConnected) return;
+  if (loadErr) box.insertBefore(h('div', { class: 'banner err' }, 'Could not load items: ' + loadErr.message), list);
+  items.sort((x, y) => String(x.item_key).localeCompare(String(y.item_key)));
 
   const filter = h('input', { type: 'search', placeholder: 'Filter', 'aria-label': 'Filter items' });
   const rows = items.map((it) => {
@@ -1051,21 +1059,57 @@ async function renderDict(box) {
     rows.push(h('tr', { class: 'add-row' }, h('td', {}, k), h('td', { class: 'dict-value' }, v), h('td', { class: 'sub' }, 'new item'), h('td', {}, add)));
   }
   list.replaceWith(h('section', { class: 'acl-list' },
-    h('div', { class: 'toolbar' }, h('h2', {}, `${items.length} item${items.length === 1 ? '' : 's'}`), items.length > 8 && filter),
+    h('div', { class: 'toolbar' }, h('h2', {}, loadErr ? 'Items' : `${items.length} item${items.length === 1 ? '' : 's'}`), items.length > 8 && filter),
     h('div', { class: 'table-wrap' }, h('table', { class: 'acl-table dict-table' },
       h('thead', {}, h('tr', {}, h('th', {}, 'Key'), h('th', {}, 'Value'), h('th', {}, 'Used in'), h('th', {}, ''))),
       h('tbody', {}, rows)))));
-  if (editable()) {
-    box.append(h('div', { class: 'actions' }, h('span', { style: 'flex:1' }),
-      h('button', { class: 'danger', onclick: (e) => deleteDict(d, e.currentTarget) }, `Delete dictionary from draft v${S.v}`)));
-  }
+  if (editable()) box.append(dictActions(d));
+}
+
+const dictActions = (d) => h('div', { class: 'actions' }, h('span', { style: 'flex:1' }),
+  h('button', { class: 'danger', onclick: (e) => deleteDict(d, e.currentTarget) }, `Delete dictionary from draft v${S.v}`));
+
+// Keys that snippets of the selected version read from dictionary name, e.g.
+// "secret" from table.lookup(edge_challenge, "secret", "").
+function dictKeysInSnippets(name) {
+  const re = new RegExp('\\btable\\.[a-z_]+\\(\\s*' + escapeRe(name) + '\\s*,\\s*"([^"]{1,256})"', 'g');
+  const keys = new Set();
+  for (const s of S.snippets) for (const m of snippetText(s).matchAll(re)) keys.add(m[1]);
+  return [...keys].sort();
+}
+
+// Write-only dictionary: no list (Fastly refuses it), only set or remove by key.
+function renderWriteOnlyDict(box, d, live, draft, syncDirty) {
+  const known = dictKeysInSnippets(d.name);
+  box.append(h('p', { class: 'sub wrap' }, 'Write-only: Fastly does not list the keys or values of this dictionary. ' +
+    'Set a key (this adds it, or replaces its value) or remove one by name.'));
+  if (S.readOnly) return;
+  const k = h('input', { type: 'text', class: 'mono', placeholder: 'key', value: draft.newKey, maxLength: 256, spellcheck: false, 'aria-label': 'Key' });
+  const v = h('input', { type: 'text', class: 'mono', placeholder: 'new value (hidden once saved)', value: draft.newValue, spellcheck: false, autocomplete: 'off', 'aria-label': 'Value' });
+  const set = h('button', { class: 'small primary' }, 'Set');
+  const remove = h('button', { class: 'small danger' }, 'Remove key');
+  const sync = () => { draft.newKey = k.value; draft.newValue = v.value; set.disabled = !k.value.trim(); remove.disabled = !k.value.trim(); syncDirty(); };
+  const pick = (key) => { k.value = key; sync(); v.focus(); };
+  k.addEventListener('input', sync);
+  v.addEventListener('input', sync);
+  v.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !set.disabled) set.click(); });
+  set.addEventListener('click', () => guarded(() => setDictItem(d, k.value.trim(), null, v.value, live, true), set));
+  remove.addEventListener('click', (e) => removeDictItem(d, k.value.trim(), live, e.currentTarget));
+  sync();
+  box.append(h('section', { class: 'acl-list' },
+    h('div', { class: 'toolbar' }, h('h2', {}, 'Set or remove an item')),
+    known.length > 0 && h('p', { class: 'sub wrap' }, `Keys read by snippets in v${S.v}: `,
+      known.map((key, i) => [i ? ', ' : '', h('button', { class: 'link mono', onclick: () => pick(key) }, key)])),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'acl-table dict-table' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Key'), h('th', {}, 'Value'), h('th', {}, ''))),
+      h('tbody', {}, h('tr', { class: 'add-row' }, h('td', {}, k), h('td', { class: 'dict-value' }, v), h('td', { class: 'nowrap' }, set, ' ', remove)))))));
 }
 
 // old: undefined = new key, null = hidden (write-only), else the current value.
 async function setDictItem(d, key, old, value, live, isNew) {
   if (!key) throw new Error('Key is required.');
   const wo = isWriteOnly(d);
-  const change = wo ? `${key}: new value (hidden)` : old === undefined ? `${key}: (new) → ${value}` : `${key}: ${old} → ${value}`;
+  const change = wo ? `${key}: new value (hidden; replaces the current value if the key exists)` : old === undefined ? `${key}: (new) → ${value}` : `${key}: ${old} → ${value}`;
   const ok = await ask(`Set an item in dictionary "${d.name}" on ${acct().name} › ${svcName()}?\n\n${change}\n\n` +
     (live ? 'This takes effect on live traffic immediately.' : 'The active version does not use this dictionary yet.') +
     (isEdgeSecurity(d) ? '\nThis dictionary controls the Next-Gen WAF edge integration.' : ''),

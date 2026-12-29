@@ -626,8 +626,11 @@ func (pt *porter) copyDict(s portContainer, dst map[string]portContainer, mode s
 	if err != nil {
 		return err
 	}
-	have := map[string]*string{} // nil value: unknown (write-only target)
-	if !created {
+	have := map[string]*string{} // nil value: unknown
+	// Fastly refuses to list a write-only dictionary, so an existing write-only
+	// target gets every source item and mirror cannot find extra keys in it.
+	dstWO := !created && dst[s.Name].WriteOnly.bool()
+	if !created && !dstWO {
 		dstI, err := pt.p.fetchPaged(pt.dst.tok, "/service/"+esc(pt.dst.sid)+"/dictionary/"+esc(id)+"/items", fields)
 		if err != nil {
 			return err
@@ -685,6 +688,9 @@ func (pt *porter) copyDict(s portContainer, dst map[string]portContainer, mode s
 	detail := fmt.Sprintf("items set %d, deleted %d", len(set), len(del))
 	if !created && len(ops) > 0 {
 		detail += " (live)"
+	}
+	if dstWO && mode == "mirror" {
+		detail += "; the target is write-only, so keys only it has could not be found or deleted"
 	}
 	pt.add("dictionary", s.Name, action, detail)
 	return nil
